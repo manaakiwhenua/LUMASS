@@ -396,9 +396,14 @@ protected:
 };
 } // namespace itk
 
-#ifdef NMItk_EXPORTS
+// Explicit instantiation (itkNMConstShapedNeighborhoodIterator.cxx) is only
+// built on WIN32 (see otbsuppl/core/CMakeLists.txt); everywhere else, users of
+// this iterator instantiate it implicitly from the .hxx.
+#if !defined(_WIN32) || defined(NMItk_EXPORTS)
 #include "itkNMConstShapedNeighborhoodIterator.hxx"
 #endif
+
+#ifdef _WIN32
 #include "otbImage.h"
 #include "otbVectorImage.h"
 
@@ -479,6 +484,7 @@ extern template class NMITK_EXPORT itk::NMConstShapedNeighborhoodIterator < otb:
 extern template class NMITK_EXPORT itk::NMConstShapedNeighborhoodIterator < otb::VectorImage<short, 3         >, itk::ZeroFluxNeumannBoundaryCondition<otb::VectorImage<short, 3         >>>;
 extern template class NMITK_EXPORT itk::NMConstShapedNeighborhoodIterator < otb::VectorImage<float, 3         >, itk::ZeroFluxNeumannBoundaryCondition<otb::VectorImage<float, 3         >>>;
 extern template class NMITK_EXPORT itk::NMConstShapedNeighborhoodIterator < otb::VectorImage<double, 3        >, itk::ZeroFluxNeumannBoundaryCondition<otb::VectorImage<double, 3        >>>;
+#endif // _WIN32
 
 
 #endif

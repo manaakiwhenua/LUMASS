@@ -1288,6 +1288,20 @@ NMLayer::mapUniqueValues(void)
         {
             QSqlDatabase db = tv->getModel()->database();
             QSqlDriver* drv = db.driver();
+
+            // NOTE: the loop below assigns the t-th result row to LUT
+            // slot t, i.e. it relies on rows arriving in key (rowidx)
+            // order. SQLite only guarantees that with an explicit
+            // ORDER BY: if mLegendValueField is indexed, the planner
+            // scans the (covering) index instead of the table and
+            // returns rows sorted by value, which scrambles the display.
+            QString orderKey = mLegendIndexField;
+            NMSqlTableModel* sqlModel = qobject_cast<NMSqlTableModel*>(tv->getModel());
+            if (sqlModel != nullptr && !sqlModel->getNMPrimaryKey().isEmpty())
+            {
+                orderKey = sqlModel->getNMPrimaryKey();
+            }
+
             QString qStr;
             if (mUseIdxMap)
             {
@@ -1301,6 +1315,12 @@ NMLayer::mapUniqueValues(void)
                 qStr = QString("SELECT %1 from %2")
                         .arg(drv->escapeIdentifier(mLegendValueField, QSqlDriver::FieldName))
                         .arg(drv->escapeIdentifier(tv->getModel()->tableName(), QSqlDriver::TableName));
+            }
+
+            if (!orderKey.isEmpty())
+            {
+                qStr += QString(" ORDER BY %1")
+                        .arg(drv->escapeIdentifier(orderKey, QSqlDriver::FieldName));
             }
 
             sqlQuery = QSqlQuery(db);

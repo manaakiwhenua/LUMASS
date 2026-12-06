@@ -219,6 +219,12 @@ protected:
     RasdamanConnector* mpRasconn;
 #endif
 
+    /*! Creates the layer's own table object for the database table
+     *  referenced by a model's data buffer, so that the layer can open
+     *  and close it without affecting the model's connection.
+     */
+    otb::AttributeTable::Pointer createLayerRAT(otb::AttributeTable::Pointer tab);
+
     otb::AttributeTable::Pointer mOtbRAT;
     otb::ImageIOBase::IOComponentType mComponentType;
 

@@ -505,14 +505,15 @@ NMImageLayer::~NMImageLayer()
 
     if (this->mTableModel != nullptr)
     {
-        QString conname;
+        delete this->mTableModel;
+        mTableModel = nullptr;
+
+        // other layers or tables may still use the connection
+        LUMASSMainWin* mainWin = NMGlobalHelper::getMainWindow();
+        if (mainWin != nullptr)
         {
-            NMSqlTableModel* sqlModel = qobject_cast<NMSqlTableModel*>(mTableModel);
-            conname = sqlModel->database().connectionName();
-            sqlModel->database().close();
-            delete this->mTableModel;
+            mainWin->releaseDbConnection(mQSqlConnectionName);
         }
-        QSqlDatabase::removeDatabase(conname);
     }
 
     if (this->mOtbRAT.IsNotNull())
@@ -1793,10 +1794,14 @@ NMImageLayer::loadLegend(const QString &filename)
                        << db.lastError().text().toStdString());
         }
 
-        QString prepStr = QString("SELECT %1 from %2")
+        // ORDER BY the primary key (rowidx): the loop below assigns the
+        // t-th result row to LUT slot t, and without an explicit ORDER BY
+        // SQLite returns rows in index order whenever mLegendValueField
+        // is indexed (covering index scan), scrambling the colours
+        QString prepStr = QString("SELECT %1 from %2 ORDER BY %3")
                             .arg(drv->escapeIdentifier(mLegendValueField, QSqlDriver::FieldName))
-                            .arg(drv->escapeIdentifier(sqlModel->tableName(), QSqlDriver::TableName));
-                            //.arg(drv->escapeIdentifier(sqlModel->getNMPrimaryKey(), QSqlDriver::FieldName));
+                            .arg(drv->escapeIdentifier(sqlModel->tableName(), QSqlDriver::TableName))
+                            .arg(drv->escapeIdentifier(sqlModel->getNMPrimaryKey(), QSqlDriver::FieldName));
         QSqlQuery q(db);
         if (!q.exec(prepStr))
         {
@@ -2944,19 +2949,11 @@ NMImageLayer::updateSourceBuffer(void)
             mSqlTableView = nullptr;
 
             NMSqlTableModel* sqlModel = qobject_cast<NMSqlTableModel*>(mTableModel);
-            sqlModel->database().close();
-            sqlModel->clear();
             delete sqlModel;
             mTableModel = nullptr;
 
-            {
-                QSqlDatabase db = QSqlDatabase::database(mQSqlConnectionName, true);
-                if (db.isValid() && db.isOpen())
-                {
-                    db.close();
-                }
-            }
-            QSqlDatabase::removeDatabase(mQSqlConnectionName);
+            // other layers or tables may still use the connection
+            NMGlobalHelper::getMainWindow()->releaseDbConnection(mQSqlConnectionName);
             mQSqlConnectionName.clear();
 
             delete mSelectionModel;
@@ -2968,7 +2965,7 @@ NMImageLayer::updateSourceBuffer(void)
             mSqlViewConn = nullptr;
         }
 
-        this->mOtbRAT = dc->getOutput(0)->getOTBTab();
+        this->mOtbRAT = this->createLayerRAT(dc->getOutput(0)->getOTBTab());
         this->updateAttributeTable();
         if (bOpenRAMTable || bOpenSQLTable)
         {
@@ -3123,7 +3120,7 @@ NMImageLayer::setImage(QSharedPointer<NMItkDataObjectWrapper> imgWrapper)
 
     this->mbUseOverviews = false;
     this->mImage = imgWrapper->getDataObject();
-    this->mOtbRAT = imgWrapper->getOTBTab();
+    this->mOtbRAT = this->createLayerRAT(imgWrapper->getOTBTab());
     this->mComponentType = imgWrapper->getItkComponentType();
     this->mNumDimensions = imgWrapper->getNumDimensions();
     this->mNumBands = imgWrapper->getNumBands();
@@ -3136,29 +3133,6 @@ NMImageLayer::setImage(QSharedPointer<NMItkDataObjectWrapper> imgWrapper)
         mOtbRAT = 0;
         mRenderer = 0;
         return;
-    }
-
-    // in case we've got an SQLite table, the connection is probably closed,
-    // and the number of records have never been calculated,
-    // so revive the table and calc the number of records that we need
-    // later on for, e.g. the mapping
-    if (    this->mOtbRAT.IsNotNull()
-        &&  this->mOtbRAT->GetTableType() == otb::AttributeTable::ATTABLE_TYPE_SQLITE
-       )
-    {
-        otb::SQLiteTable::Pointer sqltab = dynamic_cast<otb::SQLiteTable*>(mOtbRAT.GetPointer());
-        if (sqltab.IsNotNull())
-        {
-            if (sqltab->openConnection())
-            {
-                if (sqltab->PopulateTableAdmin())
-                {
-                    mNumRecords = sqltab->GetNumRows();
-                }
-
-                sqltab->CloseTable();
-            }
-        }
     }
 
     // concatenate the pipeline
@@ -3278,6 +3252,38 @@ NMImageLayer::getNumTableRecords()
     return mNumRecords;
 }
 
+
+otb::AttributeTable::Pointer
+NMImageLayer::createLayerRAT(otb::AttributeTable::Pointer tab)
+{
+    otb::SQLiteTable* src = dynamic_cast<otb::SQLiteTable*>(tab.GetPointer());
+    if (src == nullptr)
+    {
+        // no table or RAM table
+        return tab;
+    }
+
+    // The source table belongs to the model, which may be using its
+    // connection right now, so we neither re-open nor close it here.
+    otb::SQLiteTable::Pointer layerTab = otb::SQLiteTable::New();
+    layerTab->SetUseSharedCache(false);
+    layerTab->SetOpenReadOnly(true);
+    layerTab->SetDbFileName(src->GetDbFileName());
+
+    otb::AttributeTable::Pointer ret;
+    if (    layerTab->openConnection()
+        &&  layerTab->SetTableName(src->GetTableName())
+        &&  layerTab->PopulateTableAdmin()
+       )
+    {
+        // required later on for, e.g. the mapping
+        mNumRecords = layerTab->GetNumRows();
+        ret = layerTab.GetPointer();
+    }
+    layerTab->CloseTable();
+
+    return ret;
+}
 
 otb::AttributeTable::Pointer
 NMImageLayer::getRasterAttributeTable(int band)

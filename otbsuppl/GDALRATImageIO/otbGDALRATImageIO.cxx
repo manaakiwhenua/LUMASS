@@ -115,6 +115,7 @@ GDALRATImageIO::GDALRATImageIO()
 
   m_RATType = AttributeTable::ATTABLE_TYPE_RAM;
   m_RATSupport = false;
+  m_bCanWriteRAT = false;
   m_DbRATReadOnly = false;
   m_ImageUpdateMode = false;
   m_UseForcedLPR = false;
@@ -1191,18 +1192,35 @@ bool GDALRATImageIO::CanWriteFile(const char* name)
   std::string gdalDriverShortName = FilenameToGdalDriverShortName(name);
   if (gdalDriverShortName == "NOT-FOUND")
     {
-    NMLogDebug(<< "Couldn't find suitable driver for file type.");
+    NMLogError(<< "Couldn't find suitable driver for file type '" << gdalDriverShortName << "'.");
     return false;
     }
 
-  // Check the driver for support of Create or at least CreateCopy
   GDALDriver* driver = GetGDALDriverManager()->GetDriverByName(gdalDriverShortName.c_str());
   if ( GDALGetMetadataItem( driver, GDAL_DCAP_CREATE, NULL ) == NULL
        && GDALGetMetadataItem( driver, GDAL_DCAP_CREATECOPY, NULL ) == NULL )
     {
-    NMLogDebug(<< "The driver " << GDALGetDriverShortName(driver) << " does not support writing");
+    NMLogError(<< "The driver " << GDALGetDriverShortName(driver) << " does not support writing");
     return false;
     }
+
+
+//  // Check the driver for support of Create or at least CreateCopy
+//  GDALDriver* driver = GetGDALDriverManager()->GetDriverByName(gdalDriverShortName.c_str());
+//  if ( GDALGetMetadataItem( driver, GDAL_DCAP_CREATE, NULL ) == nullptr
+//       && GDALGetMetadataItem( driver, GDAL_DCAP_CREATECOPY, NULL ) == nullptr )
+//    {
+//    NMLogDebug(<< "The driver " << GDALGetDriverShortName(driver) << " does not support writing!");
+//    return false;
+//    }
+
+  // check whether the driver supports writing RAT
+  if (gdalDriverShortName.compare("KEA") == 0 || gdalDriverShortName.compare("HFA") == 0)
+  {
+      NMLogDebug(<< "The driver " << GDALGetDriverShortName(driver) << " supports RATs!");
+      this->m_bCanWriteRAT = true;
+  }
+
   return true;
 }
 
@@ -1214,7 +1232,7 @@ bool GDALRATImageIO::CanStreamWrite()
 
   if (driver == NULL)
     {
-    NMLogDebug(<< "Unable to instantiate driver " << gdalDriverShortName);
+    NMLogWarn(<< "Unable to instantiate driver " << gdalDriverShortName);
     m_CanStreamWrite = false;
     }
 
@@ -1987,32 +2005,34 @@ void GDALRATImageIO::InternalWriteImageInformation(const void* buffer)
 std::string GDALRATImageIO::FilenameToGdalDriverShortName(const std::string& name) const
 {
   std::string extension;
-  std::string gdalDriverShortName;
+  std::string gdalDriverShortName = "NOT-FOUND";
 
   // Get extension in lowercase
   extension = itksys::SystemTools::LowerCase( itksys::SystemTools::GetFilenameLastExtension(name) );
-  extension = extension.substr(1, extension.size()-1);
-
-  if ( extension == "tif" || extension == "tiff" )
-    gdalDriverShortName = "GTiff";
-  else if ( extension == "hdr" )
-    gdalDriverShortName = "ENVI";
-  else if ( extension == "img" )
-    gdalDriverShortName = "HFA";
-  else if ( extension == "ntf" )
-    gdalDriverShortName = "NITF";
-  else if ( extension == "png" )
-    gdalDriverShortName="PNG";
-  else if ( extension == "jpg" || extension== "jpeg" )
-    gdalDriverShortName="JPEG";
-  else if ( extension == "pix" )
-    gdalDriverShortName="PCIDSK";
-  else if ( extension == "lbl" || extension == "pix" )
-    gdalDriverShortName="ISIS2";
-  else if ( extension == "kea")
-    gdalDriverShortName="KEA";
-  else
-    gdalDriverShortName = "NOT-FOUND";
+  if (!extension.empty())
+  {
+      extension = extension.substr(1, extension.size()-1);
+      if ( extension == "tif" || extension == "tiff" )
+        gdalDriverShortName = "GTiff";
+      else if ( extension == "hdr" )
+        gdalDriverShortName = "ENVI";
+      else if ( extension == "img" )
+        gdalDriverShortName = "HFA";
+      else if ( extension == "ntf" )
+        gdalDriverShortName = "NITF";
+      else if ( extension == "png" )
+        gdalDriverShortName="PNG";
+      else if ( extension == "jpg" || extension== "jpeg" )
+        gdalDriverShortName="JPEG";
+      else if ( extension == "pix" )
+        gdalDriverShortName="PCIDSK";
+      else if ( extension == "lbl" || extension == "pix" )
+        gdalDriverShortName="ISIS2";
+      else if ( extension == "kea")
+        gdalDriverShortName="KEA";
+      else
+        gdalDriverShortName = "NOT-FOUND";
+  }
 
   return gdalDriverShortName;
 }
@@ -2902,8 +2922,11 @@ GDALDataset* GDALRATImageIO::CreateCopy()
 void
 GDALRATImageIO::WriteRAT(AttributeTable::Pointer intab, unsigned int iBand)
 {
-    if (intab.IsNull())
+    if (    intab.IsNull()
+         || !this->m_bCanWriteRAT
+       )
     {
+        NMLogDebug(<< "This driver cannot write RATs!" << std::endl);
         return;
     }
 

@@ -145,7 +145,8 @@ NMModelComponent::getModelParameter(const QString &paramSpec)
             //                    .arg(specList.at(1));
             //            me.setDescription(msg.toStdString());
             //            throw me;
-            param = QString("ERROR - invalid property: %1").arg(specList.at(0));
+            param = QString("Invalid property: %1").arg(specList.at(0));
+            NMLogWarn(<< param.toString().toStdString());
             return param;
         }
     }
@@ -175,7 +176,8 @@ NMModelComponent::getModelParameter(const QString &paramSpec)
         //                .arg(listIdx);
         //        me.setDescription(msg.toStdString());
         //        throw me;
-        param = QString("ERROR - index '%1' is invalid!").arg(listIdx+1);
+        param = QString("Index '%1' is invalid!").arg(listIdx+1);
+        NMLogWarn(<< param.toString().toStdString());
         return param;
     }
 

@@ -185,6 +185,14 @@ public:
         */
     bool removeDbConnection(const QString& dbFileName, const QString& conname);
 
+    /*! closes and removes a (shared) connection, unless it is
+     *  still being used by the table of any other layer or view
+     *
+     *  @param conname     connection name
+     *  @returns true      if the connection was removed
+     */
+    bool releaseDbConnection(const QString& conname);
+
 
 
     void checkRemoveLayerInfo(NMLayer* l);

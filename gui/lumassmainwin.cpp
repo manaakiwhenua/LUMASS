@@ -3334,11 +3334,19 @@ LUMASSMainWin::deleteTableObject(const QString& name)
 
             // detach from session db
             model->clear();
-            model->database().close();
+            if (dbname.compare(mSessionDbFileName) == 0)
+            {
+                model->database().close();
+            }
             delete model;
 
             auto it = mQSqlDbConnectionNameMap.find(dbname, cname);
-            if (it != mQSqlDbConnectionNameMap.end())
+            if (dbname.compare(mSessionDbFileName) != 0)
+            {
+                // layers or other tables may still use the connection
+                this->releaseDbConnection(cname);
+            }
+            else if (it != mQSqlDbConnectionNameMap.end())
             {
                 mQSqlDbConnectionNameMap.erase(it);
                 NMLogInfo(<< "De-registered connection '"
@@ -3352,7 +3360,10 @@ LUMASSMainWin::deleteTableObject(const QString& name)
                            << dbname.toStdString() << "'!");
             }
         }
-        QSqlDatabase::removeDatabase(cname);
+        if (dbname.compare(mSessionDbFileName) == 0)
+        {
+            QSqlDatabase::removeDatabase(cname);
+        }
 
         itList.value().second->close();
         mTableList.erase(itList);
@@ -3860,7 +3871,6 @@ void LUMASSMainWin::checkRemoveLayerInfo(NMLayer* l)
             return;
         }
 
-        const QString cname = tm->database().connectionName();
         const QString dbname = tm->database().databaseName();
         const QString viewtitle = tv->windowTitle();
         //QSqlDatabase db = tm->database();
@@ -3876,8 +3886,8 @@ void LUMASSMainWin::checkRemoveLayerInfo(NMLayer* l)
             mTableList.erase(viewIt);
         }
 
-        mQSqlDbConnectionNameMap.remove(dbname, cname);
-        //{QSqlDatabase::removeDatabase(cname);}
+        // note: the layer itself releases the connection
+        // (s. releaseDbConnection()) as it may be shared
 
         //tm = 0;
         //delete tv;
@@ -4722,7 +4732,62 @@ LUMASSMainWin::getNextParamExpr(const QString& expr)
 
 void LUMASSMainWin::test()
 {
+    std::random_device rd;
+    std::mt19937 gen(rd());
+    std::uniform_int_distribution<int> dist1(2, 3);
+    std::uniform_int_distribution<int> dist10(2, 5);
+    std::uniform_real_distribution<double> dbldist(0.5, 300.);
 
+    // int: LuOffset, (numOpt,) numRec
+    std::vector<std::tuple<int, int>> sizes;
+    std::vector<double> dVars;
+    size_t luOffset = 0;
+
+    int outer=dist1(gen);
+    for(int out=0; out < outer; ++out)
+    {
+        NMDebug(<< out << "  " << std::endl);
+        size_t numOpt = dist1(gen);
+        size_t numRec = dist10(gen);
+        for (int mid=0; mid < numOpt; ++mid)
+        {
+            NMDebug(<< "  " << mid << std::endl);
+            for (int in=0; in < numRec; ++in)
+            {
+                const int pos = dVars.size();
+                const double val = dbldist(gen);
+                dVars.push_back(val);
+                NMDebug(<< "    " << in << ":  "
+                        << pos << "-" << val << std::endl);
+            }
+            NMDebug(<< std::endl);
+        }
+        std::tuple<int, int> tup(luOffset, numRec);
+        sizes.push_back(tup);
+        luOffset += numOpt * numRec;
+    }
+
+
+    QString coordStr = QInputDialog::getText(this, "coords: lu opt rec", "");
+    while(!coordStr.isEmpty())
+    {
+        QStringList coordList = coordStr.split(" ");
+        int lu = std::stoi(coordList.at(0).toStdString());
+        int opt = std::stoi(coordList.at(1).toStdString());
+        int rec  = std::stoi(coordList.at(2).toStdString());
+
+        const int off = std::get<0>(sizes[lu]);
+        const int nrec = std::get<1>(sizes[lu]);
+
+        int flatId = off + opt * nrec + rec;
+
+        if (flatId < dVars.size())
+        {
+            NMLogDebug(<< coordStr.toStdString() << " = " << dVars.at(flatId));
+        }
+        coordStr = QInputDialog::getText(this, "coords: lu opt rec", "");
+    }
+    NMLogDebug(<< "FIN");
 }
 
 void
@@ -9025,6 +9090,12 @@ LUMASSMainWin::getDbConnection(const QString &dbFileName, bool bReadWrite, const
                     NMLogError(<< "Requested datbase connection is invalid!");
                     connname.clear();// = conIt.value();
                 }
+                else if (!bReadWrite)
+                {
+                    // re-opening invalidated the queries of all models
+                    // using this connection
+                    NMSqlTableModel::reloadModels(connname);
+                }
             }
         }
         else
@@ -9079,6 +9150,36 @@ LUMASSMainWin::getDbConnection(const QString &dbFileName, bool bReadWrite, const
     }
 
     return connname;
+}
+
+bool
+LUMASSMainWin::releaseDbConnection(const QString &conname)
+{
+    if (conname.isEmpty() || NMSqlTableModel::countModels(conname) > 0)
+    {
+        return false;
+    }
+
+    auto it = mQSqlDbConnectionNameMap.begin();
+    while (it != mQSqlDbConnectionNameMap.end())
+    {
+        if (it.value().compare(conname) == 0)
+        {
+            it = mQSqlDbConnectionNameMap.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
+
+    {
+        QSqlDatabase db = QSqlDatabase::database(conname, false);
+        db.close();
+    }
+    QSqlDatabase::removeDatabase(conname);
+
+    return true;
 }
 
 bool

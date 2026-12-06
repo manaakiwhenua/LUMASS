@@ -2884,9 +2884,9 @@ NMModelController::processStringParameter(const QObject* obj, const QString& str
                     {
                         tStr = tStr.replace(wholeText, QStringLiteral(""));
                         std::stringstream errstr;
-                        errstr << "WARNING: Couldn't find LUMASS setting '"
+                        errstr << "Couldn't find LUMASS setting '"
                                << m.at(1).toStdString() << "' - used an empty string instead!";
-                        NMLogDebug(<< errstr.str());
+                        NMLogWarn(<< errstr.str());
                     }
                 }
                 else if (m.at(0).compare(QString("func"), Qt::CaseInsensitive) == 0)

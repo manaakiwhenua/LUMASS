@@ -64,6 +64,8 @@
 
 #include "otbNMJSKernelFilter.h"
 
+#include <QThread>
+
 #include <cctype>
 #include <algorithm>
 #include <stack>
@@ -111,6 +113,8 @@ NMJSKernelFilter<TInputImage, TOutputImage>
 
     this->SetOutput("AuxTab", auxTab);
     this->SetNthOutput(1, auxTab);
+
+    //this->m_NumThreads = this->GetNumberOfThreads();
 }
 
 template <class TInputImage, class TOutputImage>
@@ -150,6 +154,9 @@ void
 NMJSKernelFilter<TInputImage, TOutputImage>
 ::Reset()
 {
+    // destroy any JS objects in the thread owning their engine
+    this->AdoptJSEngines();
+
     m_KernelShape = "RECTANGULAR";
     m_ActiveKernelIndices.clear();
 
@@ -248,7 +255,10 @@ NMJSKernelFilter<TInputImage, TOutputImage>
 {
     // hard-coded for now, until we find the issue why more than 1 thread
     // creates a seg-fault!
-    this->SetNumberOfThreads(1);
+    //this->SetNumberOfThreads(1);
+    //m_NumThreads = this->GetNumberOfThreads();
+
+    this->AdoptJSEngines();
 
     // make sure all images share the same size
     int fstImg = 0;
@@ -517,6 +527,37 @@ NMJSKernelFilter<TInputImage, TOutputImage>
 
     m_NumUnderflows.clear();
     m_NumUnderflows.resize(this->GetNumberOfThreads(), 0);
+
+    // let the worker threads take over the engines
+    this->ReleaseJSEngines();
+}
+
+template <class TInputImage, class TOutputImage>
+void
+NMJSKernelFilter<TInputImage, TOutputImage>
+::AdoptJSEngines()
+{
+    for (auto& engine : m_vJSEngine)
+    {
+        if (!engine.isNull() && engine->thread() == nullptr)
+        {
+            engine->moveToThread(QThread::currentThread());
+        }
+    }
+}
+
+template <class TInputImage, class TOutputImage>
+void
+NMJSKernelFilter<TInputImage, TOutputImage>
+::ReleaseJSEngines()
+{
+    for (auto& engine : m_vJSEngine)
+    {
+        if (!engine.isNull() && engine->thread() == QThread::currentThread())
+        {
+            engine->moveToThread(nullptr);
+        }
+    }
 }
 
 template <class TInputImage, class TOutputImage>
@@ -878,17 +919,19 @@ NMJSKernelFilter<TInputImage, TOutputImage>
 
         if (m_mapNameImgNeigValues.at(threadId).find(name) == m_mapNameImgNeigValues.at(threadId).end())
         {
-            //for (int th=0; th < this->GetNumberOfThreads(); ++th)
-            {
-                m_mapNameImgNeigValues.at(threadId)[name] = InputShapedIterator();
-            }
+          for (int th=0; th < this->GetNumberOfThreads(); ++th)
+          {
+              m_mapNameImgNeigValues.at(threadId)[name] = InputShapedIterator();
+              //m_mapNameImgNeigValues.at(threadId).insert(std::pair<std::string, InputShapedIterator>(name, InputShapedIterator()));
+          }
         }
 
         if (m_mapNameImgValue.at(threadId).find(name) == m_mapNameImgValue.at(threadId).end())
         {
-            //for (int th=0; th < this->GetNumberOfThreads(); ++th)
+            for (int th=0; th < this->GetNumberOfThreads(); ++th)
             {
                 m_mapNameImgValue.at(threadId)[name] = static_cast<OutputPixelType>(m_Nodata);
+                //m_mapNameImgValue.at(threadId).insert(std::pair<std::string, double>(name, static_cast<OutputPixelType>(m_Nodata)));
             }
         }
     }
@@ -1018,6 +1061,25 @@ NMJSKernelFilter< TInputImage, TOutputImage>
     // support progress methods/callbacks
     itk::ProgressReporter progress(this, threadId, outputRegionForThread.GetNumberOfPixels());
 
+    // bind this thread's engine to this thread for as long as we're using it
+    // (s. AdoptJSEngines()); note: the guard is declared before any JS
+    // object of this method, so it hands the engine back after they're gone
+    struct EngineGuard
+    {
+        QJSEngine* engine;
+        EngineGuard(QJSEngine* e) : engine(e)
+        {
+            engine->moveToThread(QThread::currentThread());
+        }
+        ~EngineGuard()
+        {
+            if (engine->thread() == QThread::currentThread())
+            {
+                engine->moveToThread(nullptr);
+            }
+        }
+    } engineGuard(m_vJSEngine[threadId].data());
+
     std::map<std::string, QJSValue>& mapKernel = m_mapNameImgKernel[threadId];
     if (m_NumNeighbourPixel)
     {
@@ -1039,7 +1101,7 @@ NMJSKernelFilter< TInputImage, TOutputImage>
             // create an iterator for each input image and keep it
             inImgIt = m_mapNameImg.begin();
             int cnt=0;
-            while (inImgIt != m_mapNameImg.end() && !this->GetAbortGenerateData())
+            while (inImgIt != m_mapNameImg.end() && inImgIt->second != nullptr && !this->GetAbortGenerateData())
             {
                 // we set all indices to active per default
                 mapInputIter[inImgIt->first] = InputShapedIterator(m_Radius, inImgIt->second, *fit);
@@ -1325,6 +1387,8 @@ void
 NMJSKernelFilter< TInputImage, TOutputImage>
 ::AfterThreadedGenerateData()
 {
+    this->AdoptJSEngines();
+
     // reporting over and under flows during
     // kernel script execution
     long long nover = 0;

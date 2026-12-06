@@ -299,6 +299,16 @@ protected:
   void CacheInputData(QSharedPointer<QJSEngine> jsengine, int threadId);
   QJSValue RunInitScript(QSharedPointer<QJSEngine> jsengine);
 
+  /*! A QJSEngine is bound to a thread: a QJSValue destroyed in any other
+   *  thread isn't freed right away, but in the engine's thread later on,
+   *  i.e. potentially while another thread uses the engine, which corrupts
+   *  the engine's memory. Hence, while the pixels are processed, each
+   *  engine is bound to the thread using it. In between, engines aren't
+   *  bound to any thread, so that the next thread may take them over.
+   */
+  void AdoptJSEngines();
+  void ReleaseJSEngines();
+
 private:
   NMJSKernelFilter(const Self&); //purposely not implemented
   void operator=(const Self&); //purposely not implemented

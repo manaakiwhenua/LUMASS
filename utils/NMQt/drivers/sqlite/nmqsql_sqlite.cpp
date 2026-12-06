@@ -378,6 +378,9 @@ bool NMQSQLiteResult::prepare(const QString &query)
 
     d->cleanup();
 
+    // the connection may have been re-opened since this result was created
+    d->access = static_cast<const NMQSQLiteDriver*>(driver())->d_func()->access;
+
     setSelect(false);
 
     const void *pzTail = NULL;
@@ -407,6 +410,14 @@ bool NMQSQLiteResult::prepare(const QString &query)
 bool NMQSQLiteResult::exec()
 {
     const QVector<QVariant> values = boundValues();
+
+    // closing the connection finalises all statements, so
+    // prepare this one again, if it's re-used after re-opening
+    if (!d->stmt && !executedQuery().isEmpty())
+    {
+        if (!prepare(executedQuery()))
+            return false;
+    }
 
     d->skippedStatus = false;
     d->skipRow = false;

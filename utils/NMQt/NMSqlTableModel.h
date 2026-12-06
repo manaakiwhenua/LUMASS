@@ -28,6 +28,7 @@
 #define ctxNMSqlTableModel "NMSqlTableModel"
 #include "nmlog.h"
 #include <QSqlTableModel>
+#include <QList>
 
 class NMSqlTableModel : public QSqlTableModel
 {
@@ -35,6 +36,7 @@ class NMSqlTableModel : public QSqlTableModel
 
 public:
     NMSqlTableModel(QObject* parent=0, QSqlDatabase db=QSqlDatabase());
+    ~NMSqlTableModel();
 
     QVariant data(const QModelIndex &idx, int role) const;
     QString getNMPrimaryKey();
@@ -49,9 +51,34 @@ public:
     QString getDatabaseName() const {return mDatabaseName;}
 
     bool select();
+    void setSort(int column, Qt::SortOrder order);
+
+    /*! Fetches the data again after the database connection has been
+     *  re-opened; keeps filter and sorting, and leaves models with
+     *  unsaved edits alone.
+     */
+    void reload();
+
+    /*! Table models (of layers and table views) share one connection per
+     *  database: number of models using the given connection.
+     */
+    static int countModels(const QString& connectionName);
+
+    /*! Reloads all models using the given connection, except for 'except' */
+    static void reloadModels(const QString& connectionName,
+                             const NMSqlTableModel* except=nullptr);
+
+signals:
+    void aboutToReload();
+    void reloaded();
 
 protected:
     QString mDatabaseName;
+    QString mConnectionName;
+    int mSortColumn;
+    Qt::SortOrder mSortOrder;
+
+    static QList<NMSqlTableModel*>& models();
 
 private:
     static const std::string ctx;

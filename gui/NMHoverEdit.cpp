@@ -506,7 +506,7 @@ NMHoverEdit::updateEditor()
     }
     else
     {
-        title = QString("Edit %3 of %1 (%2)").arg(mComp->getUserID()).arg(mCompName).arg(displayName);
+        title = QString("Edit %3 of %1 (%2)").arg(mComp->processUserID()).arg(mCompName).arg(displayName);
     }
     this->setWindowTitle(title);
 

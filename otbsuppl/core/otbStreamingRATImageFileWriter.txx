@@ -856,9 +856,10 @@ StreamingRATImageFileWriter<TInputImage>
                 if (!gioPtr->CanWriteFile(this->m_FileNames[io].c_str()))
                 {
                     itkExceptionMacro(<< "GDAL cannot write the specified file "
-                                      << "'" << this->m_FileNames[io] << "!"
-                                      << "Make sure you've got write access to the "
-                                      << "specified location and have installed "
+                                      << "'" << this->m_FileNames[io] << "! "
+                                      << "Make sure you've specified a complete file "
+                                      << "name ('/Path/Name.Type'), got write access to the "
+                                      << "specified location, and have installed "
                                       << "any potentially required GDAL plugins, e.g. "
                                       << " KEA!");
                 }
@@ -1241,14 +1242,14 @@ StreamingRATImageFileWriter<TInputImage>
                 gio->WriteRAT(m_InputRATs[inimg]);
             }
 
-            //if (m_InputRATs[inimg]->GetTableType() == otb::AttributeTable::ATTABLE_TYPE_SQLITE)
-            //{
-            //    otb::SQLiteTable* sqltab = static_cast<otb::SQLiteTable*>(m_InputRATs[inimg].GetPointer());
-            //    if (sqltab)
-            //    {
-            //        sqltab->CloseTable();
-            //    }
-            //}
+            if (m_InputRATs[inimg]->GetTableType() == otb::AttributeTable::ATTABLE_TYPE_SQLITE)
+            {
+                otb::SQLiteTable* sqltab = static_cast<otb::SQLiteTable*>(m_InputRATs[inimg].GetPointer());
+                if (sqltab)
+                {
+                    sqltab->CloseTable();
+                }
+            }
         }
 
 

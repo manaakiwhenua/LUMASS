@@ -309,7 +309,11 @@ NMIterableComponent::createExecSequence(QList<QStringList>& execList,
         NMIterableComponent* icomp = qobject_cast<NMIterableComponent*>(comp);
         if (icomp != nullptr)
         {
-            if (icomp->evalNumIterationsExpression(step) == 0)
+            // groups: use their own iteration step, not the host's
+            const unsigned int exprStep = icomp->getProcess() == nullptr
+                    ? std::min<unsigned int>(step, icomp->getIterationStep())
+                    : step;
+            if (icomp->evalNumIterationsExpression(exprStep) == 0)
             {
                 continue;
             }
@@ -1007,7 +1011,10 @@ void NMIterableComponent::linkComponents(unsigned int step,
 
     //this->processUserID();
     //mNumIterations = this->evalNumIterationsExpression(mIterationStep);
-    mNumIterations = this->evalNumIterationsExpression(step);
+    const unsigned int exprStep = mProcess == nullptr
+            ? std::min<unsigned int>(step, getIterationStep())
+            : step;
+    mNumIterations = this->evalNumIterationsExpression(exprStep);
     if (this->mProcess != 0)
     {
         this->mProcess->linkInPipeline(step, repo);
@@ -1475,6 +1482,26 @@ NMIterableComponent::componentUpdateLogic(const QMap<QString, NMModelComponent*>
                         {
                             sequentialTasks.push_back(pipe);
                             sequentialExe.push_back(pipe.last());
+                        }
+                    }
+                    else if (icomp->objectName().startsWith(QStringLiteral("SpatialOptimisation")))
+                    {
+                        int numProcs = 1;
+                        bool bConv = false;
+                        QVariant numProcsVar = icomp->getProcess()->property("NumProcs");
+                        if (numProcsVar.isValid())
+                        {
+                            int _numProcs = numProcsVar.toInt(&bConv);
+                            if (bConv)
+                            {
+                                numProcs = std::max(1, _numProcs);
+                            }
+                        }
+                        if (numProcs > 1)
+                        {
+///TO FINISH
+                            parallelTasks.push_back(pipe);
+                            parallelExe.push_back(pipe.last());
                         }
                     }
                     else

@@ -72,6 +72,9 @@
 #include <QGraphicsItem>
 #include <QGraphicsSceneMouseEvent>
 #include <QGraphicsProxyWidget>
+#include <QHeaderView>
+#include <QScrollBar>
+#include <QSignalBlocker>
 
 #include <QSqlQuery>
 #include <QSqlResult>
@@ -313,6 +316,17 @@ void NMSqlTableView::initView()
 
     // ---------------------------- THE PROGRESS DIALOG -------------------
     //mProgressDialog = new QProgressDialog(this);
+
+    // ------------------ keep the view when the table is re-loaded --------
+    // (i.e. after another table sharing the connection was edited)
+    NMSqlTableModel* sqlModel = qobject_cast<NMSqlTableModel*>(mModel);
+    if (sqlModel != nullptr)
+    {
+        connect(sqlModel, &NMSqlTableModel::aboutToReload,
+                this, &NMSqlTableView::saveViewState);
+        connect(sqlModel, &NMSqlTableModel::reloaded,
+                this, &NMSqlTableView::restoreViewState);
+    }
 
     // ------------------ check for coords zoom support--------------------
     checkCoords();
@@ -593,11 +607,123 @@ void NMSqlTableView::initView()
 }
 
 void
+NMSqlTableView::saveViewState(void)
+{
+    if (mViewStateLevel++ > 0)
+    {
+        return;
+    }
+
+    mViewStateRow = mTableView->rowAt(0);
+    mViewStateKey = QVariant();
+    const int keyCol = this->getColumnIndex(mPrimaryKey);
+    if (mViewStateRow >= 0 && keyCol >= 0)
+    {
+        mViewStateKey = mModel->index(mViewStateRow, keyCol).data();
+    }
+    mViewStateHScroll = mTableView->horizontalScrollBar()->value();
+    mViewStateNumCols = mModel->columnCount();
+    mViewStateHeader = mTableView->horizontalHeader()->saveState();
+}
+
+void
+NMSqlTableView::restoreViewState(void)
+{
+    if (mViewStateLevel != 1)
+    {
+        mViewStateLevel = qMax(0, mViewStateLevel-1);
+        return;
+    }
+
+    // ---------------- column layout -----------------------------
+    if (mModel->columnCount() == mViewStateNumCols)
+    {
+        mTableView->horizontalHeader()->restoreState(mViewStateHeader);
+    }
+    else
+    {
+        const QStringList hidden = mHiddenColumns;
+        foreach(const QString& col, hidden)
+        {
+            this->hideAttribute(col);
+        }
+    }
+
+    // ---------------- selection ---------------------------------
+    // only bother the layer, if the selection has actually changed
+    const bool bSelection =    mSelectionModel != nullptr
+                            && !mbSelectionInProgress
+                            && !this->updateQueryString(mbSwitchSelection).isEmpty();
+    QItemSelection oldSel;
+    if (bSelection)
+    {
+        oldSel = mSortFilter->getSourceSelection();
+        const QSignalBlocker blocker(mSelectionModel);
+        this->updateSelection(mbSwitchSelection);
+    }
+
+    // ---------------- scroll position ---------------------------
+    // tables are loaded in chunks, so get back to where we were;
+    const bool bInProgress = mbSelectionInProgress;
+    mbSelectionInProgress = true;
+    while (mModel->rowCount() <= mViewStateRow && mModel->canFetchMore())
+    {
+        mModel->fetchMore();
+    }
+
+    int row = qMin(mViewStateRow, mModel->rowCount()-1);
+    const int keyCol = this->getColumnIndex(mPrimaryKey);
+    if (row >= 0 && keyCol >= 0 && mViewStateKey.isValid()
+        && mModel->index(row, keyCol).data() != mViewStateKey)
+    {
+        // the record has moved, e.g. because the sort column was edited
+        for (int r=0; r < mModel->rowCount(); ++r)
+        {
+            if (mModel->index(r, keyCol).data() == mViewStateKey)
+            {
+                row = r;
+                break;
+            }
+        }
+    }
+
+    mTableView->doItemsLayout();
+    if (row >= 0)
+    {
+        mTableView->scrollTo(mModel->index(row, qMax(0, mTableView->columnAt(0))),
+                             QAbstractItemView::PositionAtTop);
+    }
+    mTableView->horizontalScrollBar()->setValue(mViewStateHScroll);
+
+    // fetching rows messes with the selected ranges, so set them again
+    if (bSelection)
+    {
+        const QItemSelection newSel = mSortFilter->getSourceSelection();
+        if (!mChkSelectedRecsOnly->isChecked())
+        {
+            mProxySelModel->setSelection(mSortFilter->getProxySelection());
+        }
+        {
+            const QSignalBlocker blocker(mSelectionModel);
+            mSelectionModel->setSelection(newSel);
+        }
+        if (newSel != oldSel)
+        {
+            emit mSelectionModel->selectionChanged(newSel, oldSel);
+        }
+    }
+    mbSelectionInProgress = bInProgress;
+    mViewStateLevel = 0;
+}
+
+void
 NMSqlTableView::refreshTableView(void)
 {
     if (mSortFilter != nullptr)
     {
+        this->saveViewState();
         mSortFilter->reloadSourceModel();
+        this->restoreViewState();
     }
 }
 
@@ -611,8 +737,18 @@ NMSqlTableView::updateEditCells(bool bChecked)
     }
     else
     {
-        this->mModel->submitAll();
+        this->saveViewState();
+
+        // another view sharing the connection may have
+        // switched it back to read-only in the meantime
+        this->mSortFilter->openWriteModel();
+        if (!this->mModel->submitAll())
+        {
+            NMLogError(<< ctx << ": Failed saving edits: "
+                       << this->mModel->lastError().text().toStdString());
+        }
         this->mSortFilter->openReadModel();
+        this->restoreViewState();
         this->mBtnEditCells->setText("Edit Cells");
     }
 }
@@ -1160,9 +1296,11 @@ void NMSqlTableView::calcColumn()
 
     QString error;
     int colidx = this->getColumnIndex(mLastClickedColumn);
+    this->saveViewState();
     int rowsAffected = mSortFilter->updateData(colidx, mLastClickedColumn, func, error);
     if (!error.isEmpty())
     {
+        this->restoreViewState();
         NMBoxErr2(NMGlobalHelper::getMainWindow(), "Calculate Column", error.toStdString());
         NMDebugCtx(ctx, << "done!");
         return;
@@ -1171,6 +1309,7 @@ void NMSqlTableView::calcColumn()
     updateProxySelection(QItemSelection(), QItemSelection());
 
     this->refreshTableView();
+    this->restoreViewState();
 
     NMDebugCtx(ctx, << "done!");
 }
@@ -1578,6 +1717,7 @@ NMSqlTableView::joinFields(const QString &targetField,
     // ---------------- prepare read/write target DB with source DB attached --------------------------
 
     // get database connections
+    mSortFilter->savePendingEdits();
     if (!mSortFilter->openWriteModel())
     {
         NMLogError(<< ctx << "::" << __FUNCTION__ << "() - no write connection to target table!");
@@ -2482,7 +2622,11 @@ NMSqlTableView::updateSelection(bool swap)
     }
     else
     {
+        // the first selection re-loads the table
+        this->saveViewState();
         mSortFilter->selectRows(queryStr, false);
+        mSortFilter->getProxySelection();
+        this->restoreViewState();
         mProxySelModel->setSelection(mSortFilter->getProxySelection());
         mSelectionModel->setSelection(mSortFilter->getSourceSelection());
         this->updateSelectionAdmin(mSortFilter->getSelCount());
@@ -2612,6 +2756,12 @@ void
 NMSqlTableView::showEvent(QShowEvent* event)
 {
     NMDebugAI(<< __FUNCTION__ << ": updating selection? ..." << std::endl);
+    if (mChkSelectedRecsOnly->isChecked())
+    {
+        // there are no highlighted rows to count in this mode
+        this->updateSelectionAdmin(mlNumSelRecs);
+        return;
+    }
     this->updateSelectionAdmin(QItemSelection(), QItemSelection());
 }
 

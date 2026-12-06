@@ -187,6 +187,14 @@ protected:
 
 	void initView();
 	void sortColumn(int col);
+
+    /*! Re-loading the table model resets the view. These methods
+     *  memorise and re-instate what the user was looking at, i.e.
+     *  scroll position, selection, 'selected records only' mode,
+     *  and column layout. Calls may be nested.
+     */
+    void saveViewState(void);
+    void restoreViewState(void);
     void processUserQuery(const QString& queryName,
                           const QString& sql);
 
@@ -247,6 +255,14 @@ protected:
     QString mCurrentSwapQuery;
     QString mBaseFilter;
     QList<int> mPickedRows;
+
+    // s. saveViewState()
+    int mViewStateLevel = 0;
+    int mViewStateRow = -1;
+    int mViewStateHScroll = 0;
+    int mViewStateNumCols = 0;
+    QVariant mViewStateKey;
+    QByteArray mViewStateHeader;
 
     QString mLayerName;
     QTableView* mTableView;

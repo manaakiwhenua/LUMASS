@@ -55,6 +55,9 @@ protected:
     QSqlTableModel* mSqlModel;
     NMSelSortSqlTableProxyModel* mProxyModel;
     QItemSelection mFullTableSelection;
+    QItemSelection mReloadSelection;
+
+    void connectReload(void);
 
 };
 

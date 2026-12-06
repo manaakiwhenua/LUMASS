@@ -157,6 +157,11 @@ NMSelSortSqlTableProxyModel::setSourceModel(QAbstractItemModel *sourceModel)
     connect(this, SIGNAL(columnsRemoved(QModelIndex,int,int)),
                sourceModel, SIGNAL(columnsRemoved(QModelIndex,int,int)));
 
+    connect(mSourceModel, &NMSqlTableModel::reloaded, this, [this]()
+    {
+        mMappingOutdated = true;
+    });
+
     mSourcePK = getSourcePK();
     mProxyPK = "nm_proxy_id";
 }
@@ -204,6 +209,7 @@ NMSelSortSqlTableProxyModel::createColumnIndex(int colidx)
         return false;
     }
 
+    savePendingEdits();
     if (!this->openWriteModel())
     {
         return false;
@@ -262,6 +268,7 @@ NMSelSortSqlTableProxyModel::sort(int column, Qt::SortOrder order)
         return;
     }
 
+    savePendingEdits();
     emit layoutAboutToBeChanged();
 
     mSourceModel->setSort(column, order);
@@ -306,6 +313,7 @@ NMSelSortSqlTableProxyModel::selectRows(const QString &queryString, bool showSel
 
     if (chngLayout)
     {
+        savePendingEdits();
         emit layoutAboutToBeChanged();
 
         this->resetSourceModel();
@@ -363,6 +371,7 @@ NMSelSortSqlTableProxyModel::clearSelection(void)
 {
     if (mSourceModel)
     {
+        savePendingEdits();
         emit layoutAboutToBeChanged();
         this->resetSourceModel();
         mLastFilter = "";
@@ -495,6 +504,25 @@ NMSelSortSqlTableProxyModel::updateSelection(QItemSelection& sel, bool bProxySel
                        .arg(drv->escapeIdentifier(tableName, QSqlDriver::TableName))
                        .arg(whereClause)
                        .arg(orderByClause);
+
+    if (bProxySelection && mMappingOutdated)
+    {
+        // the mapping table still holds the values from before the
+        // last edit, so work out the row positions from the table itself
+        QString over;
+        if (mLastColSort.first >= 0)
+        {
+            over = QString("order by %1 %2")
+                    .arg(drv->escapeIdentifier(mSourceModel->headerData(
+                            mLastColSort.first, Qt::Horizontal).toString(), QSqlDriver::FieldName))
+                    .arg(mLastColSort.second == Qt::AscendingOrder ? "asc" : "desc");
+        }
+        const QString rowid = mSourcePK.compare("rowid") == 0 ? "rowid as rowid, " : "";
+        queryStr = QString("select %1 from (select %2*, row_number() over (%3) as %1 from %4) ")
+                       .arg(mProxyPK).arg(rowid).arg(over)
+                       .arg(drv->escapeIdentifier(mSourceModel->tableName(), QSqlDriver::TableName));
+        queryStr += whereClause + " " + orderByClause;
+    }
 
     QSqlDatabase srcDb = mSourceModel->database();
     srcDb.transaction();
@@ -650,6 +678,7 @@ NMSelSortSqlTableProxyModel::insertColumn(const QString& name,
         return false;
     }
 
+    savePendingEdits();
     if (!this->openWriteModel())
     {
         //endInsertColumns();
@@ -718,6 +747,7 @@ NMSelSortSqlTableProxyModel::joinTable(const QString& joinTableName,
         return false;
     }
 
+    savePendingEdits();
     int colidx = mSourceModel->columnCount();
     QString tarTableName = mSourceModel->tableName();
 
@@ -952,6 +982,11 @@ NMSelSortSqlTableProxyModel::openReadModel(void)
         return;
     }
     mSourceModel->select();
+    mMappingOutdated = true;
+
+    // re-opening the connection invalidated the queries of
+    // all other models sharing it
+    NMSqlTableModel::reloadModels(db.connectionName(), mSourceModel);
 
     return;
 }
@@ -965,6 +1000,7 @@ NMSelSortSqlTableProxyModel::addRows(unsigned int nrows)
         return false;
     }
 
+    savePendingEdits();
     if (!this->openWriteModel())
     {
         return false;
@@ -1102,6 +1138,7 @@ NMSelSortSqlTableProxyModel::reloadSourceModel(void)
         return;
     }
 
+    savePendingEdits();
     QString tableName = mSourceModel->tableName();
     mSourceModel->clear();
     this->updateSourceModel(tableName);
@@ -1122,7 +1159,7 @@ NMSelSortSqlTableProxyModel::updateData(int colidx, const QString &column,
     QString whereClause = "";
     if (!mLastFilter.isEmpty())
     {
-        if (expr.indexOf(QStringLiteral("where") >= 0))
+        if (expr.indexOf(QStringLiteral("where")) >= 0)
         {
             error = QString("Double where clause! Please clear the current selection "
                             " before using a where clause in your update statement!");
@@ -1132,6 +1169,7 @@ NMSelSortSqlTableProxyModel::updateData(int colidx, const QString &column,
         whereClause = QString("where %1").arg(mLastFilter);
     }
 
+    savePendingEdits();
     if (!this->openWriteModel())
     {
         return ret;
@@ -1193,6 +1231,7 @@ NMSelSortSqlTableProxyModel::removeColumn(const QString& name)
         return false;
     }
 
+    savePendingEdits();
     if (!this->openWriteModel())
     {
         return false;
@@ -1307,18 +1346,59 @@ NMSelSortSqlTableProxyModel::removeColumn(const QString& name)
 
 //}
 
+void
+NMSelSortSqlTableProxyModel::savePendingEdits(void)
+{
+    if (mSourceModel == nullptr || !mSourceModel->isDirty())
+    {
+        return;
+    }
+
+    if (!openWriteModel())
+    {
+        return;
+    }
+
+    if (!mSourceModel->submitAll())
+    {
+        NMLogError(<< ctx << ": Failed saving edits: "
+                   << mSourceModel->lastError().text().toStdString());
+    }
+    mMappingOutdated = true;
+}
+
 bool
 NMSelSortSqlTableProxyModel::createMappingTable(void)
 {
-    // ==================================================================
-    // drop any previously created mapping tables
-    // ==================================================================
+    // if the connection is already writable, a table is being edited:
+    // leave it alone, since switching it back re-loads the table
+    // and drops any unsaved edits
+    const bool bEditing =    mSourceModel->database().isOpen()
+                          && !mSourceModel->database().connectOptions().contains(
+                                QStringLiteral("READONLY"));
 
     if (!openWriteModel())
     {
         NMLogError(<< "NMSelSortSqlTableProxyModel::createMappingTable() - openWriteModel failed!");
         return false;
     }
+
+    const bool ret = this->populateMappingTable();
+    if (!bEditing)
+    {
+        openReadModel();
+    }
+    mMappingOutdated = !ret;
+
+    return ret;
+}
+
+bool
+NMSelSortSqlTableProxyModel::populateMappingTable(void)
+{
+    // ==================================================================
+    // drop any previously created mapping tables
+    // ==================================================================
 
     QSqlDatabase db = mSourceModel->database();
     {
@@ -1493,8 +1573,6 @@ NMSelSortSqlTableProxyModel::createMappingTable(void)
     queryInsert.finish();
     queryInsert.clear();
     db.commit();
-
-    openReadModel();
 
     return true;
 }

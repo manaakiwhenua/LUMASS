@@ -25,6 +25,7 @@
 #include "nmlog.h"
 
 #include "NMFastTrackSelectionModel.h"
+#include "NMSqlTableModel.h"
 #include "private/qitemselectionmodel_p.h"
 
 class NMFastTrackSelectionModelPrivate : public QItemSelectionModelPrivate
@@ -49,6 +50,7 @@ NMFastTrackSelectionModel::NMFastTrackSelectionModel(QAbstractItemModel* model)
     {
         mProxyModel = new NMSelSortSqlTableProxyModel(this);
         mProxyModel->setSourceModel(mSqlModel);
+        this->connectReload();
     }
 }
 
@@ -62,7 +64,37 @@ NMFastTrackSelectionModel::NMFastTrackSelectionModel(QAbstractItemModel* model, 
     {
         mProxyModel = new NMSelSortSqlTableProxyModel(this);
         mProxyModel->setSourceModel(mSqlModel);
+        this->connectReload();
     }
+}
+
+void
+NMFastTrackSelectionModel::connectReload(void)
+{
+    NMSqlTableModel* sqlModel = qobject_cast<NMSqlTableModel*>(mSqlModel);
+    if (sqlModel == nullptr)
+    {
+        return;
+    }
+
+    // re-loading resets the model and thereby clears the selection
+    connect(sqlModel, &NMSqlTableModel::aboutToReload, this, [this]()
+    {
+        mReloadSelection = this->getSelection();
+    });
+    connect(sqlModel, &NMSqlTableModel::reloaded, this, [this]()
+    {
+        Q_D(NMFastTrackSelectionModel);
+        d->ranges.clear();
+        foreach(const QItemSelectionRange& range, mReloadSelection)
+        {
+            if (range.isValid())
+            {
+                d->ranges.append(range);
+            }
+        }
+        mReloadSelection.clear();
+    });
 }
 
 NMFastTrackSelectionModel::~NMFastTrackSelectionModel()

@@ -114,6 +114,11 @@ public:
     int getNumTableRecords(void);
     long getSelCount(void) {return mLastSelCount;}
 
+    /*! Saves unsaved cell edits; to be called before anything that
+     *  re-loads the source model, as this would drop them.
+     */
+    void savePendingEdits();
+
     bool joinTable(const QString& joinTableName, const QString& joinFieldName,
                    const QString& tarFieldName);
     std::pair<int, Qt::SortOrder> getLastColSort(){return mLastColSort;}
@@ -143,6 +148,11 @@ protected:
     bool updateSelection(QItemSelection& sel, bool bProxySelection=true);
     void resetSourceModel();
     bool createMappingTable();
+    bool populateMappingTable();
+
+    // table data has (potentially) changed since
+    // the mapping table was created
+    bool mMappingOutdated = false;
     void updateSourceModel(const QString& table);
 
     QString mDbFileName;

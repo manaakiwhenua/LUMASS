@@ -70,6 +70,8 @@
 #include <algorithm>
 #include <stack>
 #include <regex>
+#include <limits>
+#include <cmath>
 
 #include "itkConstNeighborhoodIterator.h"
 #include "itkNeighborhoodInnerProduct.h"
@@ -181,6 +183,7 @@ NMJSKernelFilter<TInputImage, TOutputImage>
     m_minVal.clear();
     m_maxVal.clear();
     m_sumVal.clear();
+    m_vthTotalPixels.clear();
 
     this->Modified();
 }
@@ -370,6 +373,7 @@ NMJSKernelFilter<TInputImage, TOutputImage>
         m_maxVal.clear();
         m_sumVal.clear();
         m_mapStatNameIdx.clear();
+        m_vthTotalPixels.assign(this->GetNumberOfThreads(), 0);
 
 
         // ----------------------------------------------------------------------
@@ -1398,6 +1402,10 @@ NMJSKernelFilter< TInputImage, TOutputImage>
         nover += m_NumOverflows.at(th);
         nunder += m_NumUnderflows.at(th);
         m_PixelCounter += m_vthPixelCounter.at(th);
+        if (th < m_vthTotalPixels.size())
+        {
+            m_vthTotalPixels[th] += m_vthPixelCounter.at(th);
+        }
     }
 
     if (nover || nunder)
@@ -1407,127 +1415,144 @@ NMJSKernelFilter< TInputImage, TOutputImage>
                         << "Double check your results!");
     }
 
-    bool bSumUp = m_PixelCounter >= m_NumPixels ? true : false;
-
-    // nothing left to do if we're not producing a
-    // aux value summary
-    if (m_vKernelStore.size() == 0)
+    // the aux value summary is produced once the whole image has
+    // been processed; the kernel stores persist across stream regions,
+    // i.e. they hold the final values of each thread by then
+    const bool bSumUp = m_PixelCounter >= m_NumPixels ? true : false;
+    if (!bSumUp)
     {
-        if (bSumUp)
-        {
-            Reset();
-        }
         return;
     }
 
-    // just summing up the aux values across threads
-    // i.e. 0: min
-    //      1: max
-    //      2: mean
-    //      3: sum
-
-    int nthreads = this->GetNumberOfThreads();
-
-    // create output table with variable values for further
-    // processing
-    otb::SQLiteTable::Pointer auxTab;// = otb::SQLiteTable::New();
-    auxTab = static_cast<otb::SQLiteTable*>(this->GetAuxOutput().GetPointer());
-    bool bTableMagic = false;
-
-    if (bSumUp)
+    if (m_vKernelStore.size() == 0 || m_mapStatNameIdx.size() == 0)
     {
-        //if (auxTab->CreateTable("") == otb::SQLiteTable::ATCREATE_CREATED)
-        if (auxTab.IsNotNull())
-        {
-            if (auxTab->GetDbConnection() == nullptr)
-            {
-                if (!auxTab->openConnection())
-                {
-                    NMProcErr(<< "failed to open connection to AUX table!");
-                }
-            }
+        Reset();
+        return;
+    }
 
-            bTableMagic = true;
-            auxTab->BeginTransaction();
+    // numeric variables defined by the init script (in their original order)
+    const size_t nvars = m_mapStatNameIdx.size();
+    std::vector<std::string> names(nvars);
+    for (const auto& ni : m_mapStatNameIdx)
+    {
+        names[ni.second] = ni.first;
+    }
+
+    // summarise the threads' final values (threads that processed pixels only)
+    std::vector<double> vmin(nvars, itk::NumericTraits<double>::max());
+    std::vector<double> vmax(nvars, itk::NumericTraits<double>::NonpositiveMin());
+    std::vector<double> vsum(nvars, 0.0);
+    // (shifted) sums for the (population) stddev; shifting by the first
+    // value avoids cancellation errors (e.g. constant values -> 0)
+    std::vector<double> vshift(nvars, 0.0);
+    std::vector<double> vsumd(nvars, 0.0);
+    std::vector<double> vsumd2(nvars, 0.0);
+    std::vector<double> vcnt(nvars, 0.0);
+
+    const int nthreads = this->GetNumberOfThreads();
+    for (int t=0; t < nthreads && t < m_vKernelStore.size(); ++t)
+    {
+        if (t < m_vthTotalPixels.size() && m_vthTotalPixels[t] == 0)
+        {
+            continue;
+        }
+
+        for (size_t l=0; l < nvars; ++l)
+        {
+            QJSValue auxVal = m_vKernelStore[t].property(QString::fromStdString(names[l]));
+            if (!auxVal.isNumber())
+            {
+                continue;
+            }
+            const double v = auxVal.toNumber();
+            vmin[l] = std::min(vmin[l], v);
+            vmax[l] = std::max(vmax[l], v);
+            if (vcnt[l] == 0)
+            {
+                vshift[l] = v;
+            }
+            vsum[l] += v;
+            const double d = v - vshift[l];
+            vsumd[l] += d;
+            vsumd2[l] += d * d;
+            vcnt[l] += 1.0;
+        }
+    }
+
+    std::vector<double> vmean(nvars, 0.0);
+    std::vector<double> vsd(nvars, 0.0);
+    for (size_t l=0; l < nvars; ++l)
+    {
+        if (vcnt[l] > 0)
+        {
+            vmean[l] = vsum[l] / vcnt[l];
+            vsd[l] = ::sqrt(std::max(0.0, (vsumd2[l] - vsumd[l] * vsumd[l] / vcnt[l]) / vcnt[l]));
         }
         else
         {
-            NMProcErr(<< "failed creating AUX table!");
+            vmin[l] = vmax[l] = std::numeric_limits<double>::quiet_NaN();
         }
+    }
+
+    const std::vector<std::string> statNames = {"min", "max", "mean", "sum", "stddev"};
+    const std::vector<std::vector<double>* > stats = {&vmin, &vmax, &vmean, &vsum, &vsd};
+
+    // create output table with variable values for further processing:
+    // one row per statistic, identified by the (text) column 'statistic'
+    otb::SQLiteTable::Pointer auxTab = static_cast<otb::SQLiteTable*>(this->GetAuxOutput().GetPointer());
+    if (auxTab.IsNull())
+    {
+        NMProcErr(<< "failed creating AUX table!");
+        Reset();
+        return;
+    }
+    if (auxTab->GetDbConnection() == nullptr && !auxTab->openConnection())
+    {
+        NMProcErr(<< "failed to open connection to AUX table!");
+        Reset();
+        return;
     }
 
     std::vector< std::string > colnames;
-    std::vector< otb::AttributeTable::TableColumnType > coltypes;
     std::vector< otb::AttributeTable::ColumnValue > colvalues;
 
-    // extract aux values from JS Engine
-
-    for (int t=0; t < nthreads; ++t)
+    auxTab->BeginTransaction();
+    colnames.push_back("statistic");
+    if (auxTab->ColumnExists(colnames[0]) < 0)
     {
-        QJSValueIterator auxIt(m_vKernelStore[t]);
-        while (auxIt.hasNext())
-        {
-            auxIt.next();
-            std::string name = auxIt.name().toStdString();
-            QJSValue auxVal = auxIt.value();
-
-            // only track numerical values and those that were defined
-            // as part of the init script - any additional ones added
-            // in the main script are not accounted for
-            if (    auxVal.isNumber()
-                    && m_mapStatNameIdx.find(name) != m_mapStatNameIdx.end()
-                    )
-            {
-                if (t==0 && bSumUp && bTableMagic && auxTab->ColumnExists(name) < 0)
-                {
-                    auxTab->AddColumn(name, otb::AttributeTable::ATTYPE_DOUBLE);
-                    colnames.push_back(name);
-                    coltypes.push_back(otb::AttributeTable::ATTYPE_DOUBLE);
-                    otb::AttributeTable::ColumnValue cval;
-                    cval.type = otb::AttributeTable::ATTYPE_DOUBLE;
-                    colvalues.push_back(cval);
-                }
-                m_minVal[m_mapStatNameIdx[name]] = std::min(m_minVal[m_mapStatNameIdx[name]], auxVal.toNumber());
-                m_maxVal[m_mapStatNameIdx[name]] = std::max(m_maxVal[m_mapStatNameIdx[name]], auxVal.toNumber());
-                m_sumVal[m_mapStatNameIdx[name]] += auxVal.toNumber();
-            }
-        }
+        auxTab->AddColumn(colnames[0], otb::AttributeTable::ATTYPE_STRING);
     }
+    otb::AttributeTable::ColumnValue sval;
+    sval.type = otb::AttributeTable::ATTYPE_STRING;
+    colvalues.push_back(sval);
 
-    if (bTableMagic)
+    for (size_t l=0; l < nvars; ++l)
     {
-        auxTab->EndTransaction();
-
-        auxTab->PrepareBulkSet(colnames, true);
-        for (int n=0; n < m_minVal.size(); ++n)
+        if (auxTab->ColumnExists(names[l]) < 0)
         {
-            colvalues[n].dval = m_minVal[n];
+            auxTab->AddColumn(names[l], otb::AttributeTable::ATTYPE_DOUBLE);
         }
-        auxTab->DoBulkSet(colvalues);
+        colnames.push_back(names[l]);
+        otb::AttributeTable::ColumnValue cval;
+        cval.type = otb::AttributeTable::ATTYPE_DOUBLE;
+        colvalues.push_back(cval);
+    }
+    auxTab->EndTransaction();
 
-        for (int n=0; n < m_maxVal.size(); ++n)
+    auxTab->PrepareBulkSet(colnames, true);
+    for (size_t s=0; s < statNames.size(); ++s)
+    {
+        std::vector<char> sname(statNames[s].begin(), statNames[s].end());
+        sname.push_back('\0');
+        colvalues[0].tval = sname.data();
+        for (size_t l=0; l < nvars; ++l)
         {
-            colvalues[n].dval = m_maxVal[n];
-        }
-        auxTab->DoBulkSet(colvalues);
-
-        for (int n=0; n < m_sumVal.size(); ++n)
-        {
-            colvalues[n].dval = m_sumVal[n] / (double)m_NumPixels;
-        }
-        auxTab->DoBulkSet(colvalues);
-
-        for (int n=0; n < m_sumVal.size(); ++n)
-        {
-            colvalues[n].dval = m_sumVal[n];
+            colvalues[l+1].dval = (*stats[s])[l];
         }
         auxTab->DoBulkSet(colvalues);
     }
 
-    if (bSumUp)
-    {
-        Reset();
-    }
+    Reset();
 }
 
 /**

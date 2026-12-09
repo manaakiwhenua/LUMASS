@@ -317,6 +317,8 @@ private:
   long long m_NumPixels;
   long long m_PixelCounter;
   std::vector<long long> m_vthPixelCounter;
+  // pixels processed per thread across all stream regions (s. aux summary)
+  std::vector<long long> m_vthTotalPixels;
   int m_NumNeighbourPixel;
 
   InputSizeType m_Radius;

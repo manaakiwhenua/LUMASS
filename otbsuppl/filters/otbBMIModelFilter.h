@@ -177,6 +177,30 @@ protected:
     void ResetPipeline(void);
     void GenerateData(void);
     void BeforeThreadedGenerateData(void);
+
+    /*! Calls the optional Python function '<BMIClass>_init(bmi)' with the
+     *  BMI object, e.g. to initialise data from tables before an image is
+     *  processed; called once per image, i.e. before its first stream region
+     */
+    void RunInitFunc(void);
+
+    /*! Calls the optional Python method '<BMIClass>_finalize(self)' (or module
+     *  function '<BMIClass>_finalize(bmi)') once the whole image has been
+     *  processed, i.e. after the aux variable summaries have been written
+     *  into the aux table
+     */
+    void RunFinalizeFunc(void);
+
+    /*! Calls the optional Python hook 'funcName', either as method on the
+     *  BMI object or as module-level function taking the BMI object
+     */
+    void RunPyHook(const std::string& funcName);
+
+    /*! Summarises the aux variables' final values across the threads that
+     *  ran the kernel function (update() runs count as a single thread) and
+     *  writes min, max, mean, sum and stddev into the aux table output
+     */
+    void WriteAuxStats(void);
     void ThreadedGenerateData(const OutputImageRegionType & outputRegionForThread,
                               itk::ThreadIdType threadId);
     void AfterThreadedGenerateData(void);
@@ -208,6 +232,8 @@ protected:
 
     std::shared_ptr<bmi::PythonBMI> m_BMIModule;
     std::string m_KernelFuncName;
+    std::string m_InitFuncName;
+    std::string m_FinalizeFuncName;
     kfunc_type m_KernelFunc;
     int m_AuxIntDataSize;
     int m_AuxDoubleDataSize;
@@ -220,11 +246,12 @@ protected:
     std::string m_AuxVarAr_Name;
 
     std::vector<std::string> m_AuxVarNames;
+    // per-thread copies of 'auxVarAr' used by the kernel function
     std::vector<std::vector<double_t> > m_vthAuxVarAr;
-    std::vector<std::vector<double_t> > m_vthAuxVarValMin;
-    std::vector<std::vector<double_t> > m_vthAuxVarValMax;
-    std::vector<std::vector<double_t> > m_vthAuxVarValSum;
-    std::vector<std::vector<double_t> > m_vthAuxVarValSum2;
+    // number of pixels processed by each thread (across stream regions)
+    std::vector<uint64_t> m_vthNumPix;
+    // number of threads running the kernel function
+    int m_KernelNumThreads;
 
 
     uint8_t m_NumOutputs;

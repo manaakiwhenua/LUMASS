@@ -77,6 +77,9 @@
 
 #include "nmlog.h"
 #include "otbBMIModelFilter.h"
+#include <algorithm>
+#include <map>
+#include <cctype>
 
 #include "itkConstNeighborhoodIterator.h"
 #include "itkNeighborhoodAlgorithm.h"
@@ -137,10 +140,12 @@ BMIModelFilter<TInputImage, TOutputImage>
        m_AuxVarDataIndex(-1),
        m_AuxVarArLen(0),
        m_AuxVarAr_Name("auxVarAr"),
-       m_AuxVarNames_Name("auxVarNames")
+       m_AuxVarNames_Name("auxVarNames"),
+       m_KernelFunc(nullptr)
 {
     this->SetNumberOfRequiredOutputs(m_NumOutputs);
     m_KernelRadius.Fill(0);
+    m_KernelNumThreads = 1;
 }
 
 template <class TInputImage, class TOutputImage>
@@ -203,6 +208,8 @@ BMIModelFilter<TInputImage, TOutputImage>
     m_BMIModule = bmiModule;
     NMProcDebug(<< ">>>>>>>>>>>> m_BMIModule::use_count()=" << m_BMIModule.use_count() << std::endl);
     m_KernelFuncName = m_BMIModule->mBMIClass + "_kfunc";
+    m_InitFuncName = m_BMIModule->mBMIClass + "_init";
+    m_FinalizeFuncName = m_BMIModule->mBMIClass + "_finalize";
 
 
     // set the number of outputs produced by
@@ -267,8 +274,10 @@ BMIModelFilter<TInputImage, TOutputImage>
         {
             m_AuxTable = otb::SQLiteTable::New();
             m_AuxTable->SetUseSharedCache(false);
+            // the random suffix keeps runs below one second apart
             std::string tabName = m_WorkspacePath + "/" + this->m_BMIModule->mBMIClass + "_" +
-                                  m_AuxVarAr_Name + "_stats_" + timeStr + ".ldb";
+                                  m_AuxVarAr_Name + "_stats_" + timeStr + "_" +
+                                  m_AuxTable->GetRandomString(10) + ".ldb";
             if (m_AuxTable->CreateTable(tabName) == otb::SQLiteTable::ATCREATE_ERROR)
             {
                 itkExceptionMacro(<< "Failed to create '" << tabName << "'!");
@@ -852,7 +861,19 @@ void BMIModelFilter<TInputImage, TOutputImage>
         this->GetMultiThreader()->SetSingleMethod(this->ThreaderCallback, &str);
 
         // multithread the execution
-        this->GetMultiThreader()->SingleMethodExecute();
+        // note: release the GIL while the kernel threads are running; otherwise
+        // any kernel function that needs the GIL (e.g. numba's lazy per-thread
+        // initialisation of the np.random state) deadlocks, since this thread
+        // would hold it while waiting for the kernel threads to finish;
+        // (RunKernelFunc doesn't access any Python objects)
+        {
+            std::unique_ptr<py::gil_scoped_release> nogil;
+            if (Py_IsInitialized() && PyGILState_Check())
+            {
+                nogil.reset(new py::gil_scoped_release());
+            }
+            this->GetMultiThreader()->SingleMethodExecute();
+        }
     }
     else
     {
@@ -1031,14 +1052,6 @@ BMIModelFilter<TInputImage, TOutputImage>
                              in_nhbufCont, outbuf, //out_nhbufCont,
                              m_AuxIntData.data(), m_AuxDoubleData.data(), m_vthAuxVarAr.at(threadId).data());
 
-                // store aux variable stats
-                for (int l=0; l < m_AuxVarNames.size(); ++l)
-                {
-                    m_vthAuxVarValMin[threadId][l] = std::min(m_vthAuxVarValMin[threadId][l], m_vthAuxVarAr[threadId][l]);
-                    m_vthAuxVarValMax[threadId][l] = std::max(m_vthAuxVarValMax[threadId][l], m_vthAuxVarAr[threadId][l]);
-                    m_vthAuxVarValSum[threadId][l] += m_vthAuxVarAr[threadId][l];
-                    m_vthAuxVarValSum2[threadId][l] += (m_vthAuxVarAr[threadId][l] * m_vthAuxVarAr[threadId][l]);
-                }
 
                 for (int out=0; out < numOutputs; ++out)
                 {
@@ -1080,6 +1093,12 @@ BMIModelFilter<TInputImage, TOutputImage>
     delete[] in_nhbufCont;
     delete[] in_nhCont;
     //delete[] outPixIndex;
+
+    // keep track of which threads actually processed pixels (s. WriteAuxStats)
+    if (threadId < m_vthNumPix.size())
+    {
+        m_vthNumPix[threadId] += numPixel;
+    }
 }
 
 
@@ -1119,10 +1138,8 @@ BMIModelFilter<TInputImage, TOutputImage>
     m_AuxIntDataSize = 0;
 
     m_vthAuxVarAr.clear();
-    m_vthAuxVarValMin.clear();
-    m_vthAuxVarValMax.clear();
-    m_vthAuxVarValSum.clear();
-
+    m_vthNumPix.clear();
+    m_KernelNumThreads = 1;
 }
 
 template <class TInputImage, class TOutputImage>
@@ -1165,6 +1182,30 @@ void BMIModelFilter<TInputImage, TOutputImage>
     {
         return;
     }
+
+    // run the user's init function before anything is read from the
+    // BMI object, so that the kernel gets to see what it has set up
+    // (i.e. the values of 'auxVarAr' are copied for each thread below)
+    if (m_PixCount == 0)
+    {
+        // tell the BMI object how many (ITK) threads run the kernel function,
+        // e.g. to split thresholds or counts into per-thread shares
+        m_KernelNumThreads = (m_KernelFunc != nullptr && m_IsThreadable)
+                             ? static_cast<int>(this->GetNumberOfThreads())
+                             : 1;
+        try
+        {
+            py::dict pysettings = m_BMIModule->mPyObject.attr("settings");
+            pysettings["kernel_num_threads"] = py::int_(m_KernelNumThreads);
+        }
+        catch (py::error_already_set& eas)
+        {
+            itkExceptionMacro(<< "Failed setting 'kernel_num_threads': " << eas.what());
+        }
+
+        this->RunInitFunc();
+    }
+
     std::string pyListErrMsg =
             "Please provide 'auxVarNames' as Python List (e.g. settings['auxVarNames'] = ['var1', 'var2'])";
 
@@ -1194,6 +1235,7 @@ void BMIModelFilter<TInputImage, TOutputImage>
         itkExceptionMacro(<< pyListErrMsg);
     }
 
+    m_AuxVarNames.clear();
     for (auto item : settings)
     {
         std::string key = item.first.cast<std::string>();
@@ -1224,52 +1266,108 @@ void BMIModelFilter<TInputImage, TOutputImage>
         }
     }
 
-    if (    m_PixCount == 0
-         //&& m_AuxVarArLen > 0
-       )
+    // per-thread copies of 'auxVarAr' (as set up by the AuxVars section of the
+    // component's yaml configuration and/or the <BMIClass>_init hook); they
+    // persist across stream regions and are summarised in AfterThreadedGenerateData
+    if (m_PixCount == 0)
     {
-        for (int t=0; t < numThreads + 1; ++t)
+        m_vthAuxVarAr.clear();
+        for (int t=0; t < numThreads; ++t)
         {
-            std::vector<double_t> val;
-            std::vector<double_t> minVal;
-            std::vector<double_t> maxVal;
-            std::vector<double_t> sumVal;
-            std::vector<double_t> sumVal2;
-            for (int l=0; l < m_AuxVarArLen; ++l)
+            m_vthAuxVarAr.push_back(std::vector<double_t>(auxVar, auxVar + m_AuxVarArLen));
+        }
+        m_vthNumPix.assign(numThreads, 0);
+    }
+}
+
+template <class TInputImage, class TOutputImage>
+void BMIModelFilter<TInputImage, TOutputImage>
+::RunPyHook(const std::string& funcName)
+{
+    // Hooks are optional. We look for
+    //   1. a method '<funcName>(self)' on the BMI object, or, if there's none,
+    //   2. a module-level function '<funcName>(bmi)', which gets the BMI object
+    //      passed as its only argument (kept for backward compatibility)
+    if (funcName.empty() || m_BMIModule == nullptr)
+    {
+        return;
+    }
+    std::string errMsg;
+    try
+    {
+        py::object& bmiObj = m_BMIModule->mPyObject;
+        if (bmiObj.ptr() == nullptr || bmiObj.is_none())
+        {
+            errMsg = "Python BMI object '" + m_BMIModule->mBMIClass + "' is not available!";
+        }
+        else
+        {
+            py::object hookFunc;
+            bool bIsMethod = false;
+            if (py::hasattr(bmiObj, funcName.c_str()))
             {
-                if (t < numThreads)
+                hookFunc = bmiObj.attr(funcName.c_str());
+                bIsMethod = true;
+            }
+            else
+            {
+                py::module_ module = py::module_::import(m_BMIModule->mPyModuleName.c_str());
+                if (!py::hasattr(module, funcName.c_str()))
                 {
-                    val.push_back(auxVar[l]);
+                    return;
                 }
-                minVal.push_back(itk::NumericTraits<double_t>::max());
-                maxVal.push_back(itk::NumericTraits<double_t>::NonpositiveMin());
-                sumVal.push_back(itk::NumericTraits<double_t>::ZeroValue());
-                sumVal2.push_back(itk::NumericTraits<double_t>::ZeroValue());
+                hookFunc = module.attr(funcName.c_str());
             }
-            if (t < numThreads)
+
+            if (!PyCallable_Check(hookFunc.ptr()))
             {
-                m_vthAuxVarAr.push_back(val);
+                errMsg = "'" + funcName + "' is not callable!";
             }
-            m_vthAuxVarValMin.push_back(minVal);
-            m_vthAuxVarValMax.push_back(maxVal);
-            m_vthAuxVarValSum.push_back(sumVal);
-            m_vthAuxVarValSum2.push_back(sumVal2);
+            else
+            {
+                NMProcDebug(<< "Calling '" << funcName << "' ("
+                            << (bIsMethod ? "method" : "module function") << ") ...");
+                ::PyStdErrOutStreamRedirect redir{};
+                if (bIsMethod)
+                {
+                    hookFunc();
+                }
+                else
+                {
+                    hookFunc(bmiObj);
+                }
+                m_BMIModule->logPyOutput(redir.stdoutString());
+            }
         }
     }
-    // re-init min, max, and zero to 'neutral' starting values
-    else if (m_PixCount < m_NumLPRPixels)
+    catch (py::error_already_set& eas)
     {
-        for (int th=0; th < numThreads; ++th)
-        {
-            for (int len=0; len < m_AuxVarArLen; ++len)
-            {
-                m_vthAuxVarValMin[th][len] = itk::NumericTraits<double_t>::max();
-                m_vthAuxVarValMax[th][len] = itk::NumericTraits<double_t>::NonpositiveMin();
-                m_vthAuxVarValSum[th][len] = itk::NumericTraits<double_t>::ZeroValue();
-                m_vthAuxVarValSum2[th][len] = itk::NumericTraits<double_t>::ZeroValue();
-            }
-        }
+        errMsg = funcName + ": " + eas.what();
     }
+    catch (std::exception& se)
+    {
+        errMsg = funcName + ": " + se.what();
+    }
+
+    if (!errMsg.empty())
+    {
+        NMProcErr(<< errMsg);
+        itkExceptionMacro(<< errMsg);
+    }
+}
+
+template <class TInputImage, class TOutputImage>
+void BMIModelFilter<TInputImage, TOutputImage>
+::RunInitFunc(void)
+{
+    this->RunPyHook(m_InitFuncName);
+}
+
+template <class TInputImage, class TOutputImage>
+void BMIModelFilter<TInputImage, TOutputImage>
+::RunFinalizeFunc(void)
+{
+    this->RunPyHook(m_FinalizeFuncName);
 }
 
 template <class TInputImage, class TOutputImage>
@@ -1285,133 +1383,155 @@ template <class TInputImage, class TOutputImage>
 void BMIModelFilter<TInputImage, TOutputImage>
 ::AfterThreadedGenerateData(void)
 {
-    if (    m_AuxVarNames.size() == 0
-         || m_AuxVarArLen < m_AuxVarNames.size())
-    {
-        if (m_PixCount >= m_NumLPRPixels)
-        {
-            ResetPipeline();
-        }
-        return;
-    }
-
-    // sum thread / stream region values
-    const int numThreads = this->GetNumberOfThreads();
-    const int total = numThreads;
-
-    // in case of not using the (non-threaded) (C callback) kernel function,
-    // we need to fetch the python buffer and update the local auVar vectors
-    if (     (    m_KernelFunc == nullptr
-               || m_NumNeighbourPixel == 0
-             )
-         &&  this->m_BMIModule != nullptr
-       )
-    {
-        double_t* auxVar = static_cast<double_t*>(m_BMIModule->GetValuePtr(m_AuxVarAr_Name));
-        for (int t=0; t < numThreads; ++t)
-        {
-            for (int l=0; l < m_AuxVarNames.size(); ++l)
-            {
-                m_vthAuxVarValMin[t][l] = std::min(m_vthAuxVarValMin[t][l], auxVar[l]);
-                m_vthAuxVarValMax[t][l] = std::max(m_vthAuxVarValMax[t][l], auxVar[l]);
-                m_vthAuxVarValSum[t][l] += auxVar[l];
-                m_vthAuxVarValSum2[t][l] += auxVar[l] * auxVar[l];
-            }
-        }
-    }
-
-    // adding the overall thread totals!
-    for (int t=0; t < numThreads; ++t)
-    {
-        for (int l=0; l < m_AuxVarNames.size(); ++l)
-        {
-            m_vthAuxVarValMin[total][l] = std::min(m_vthAuxVarValMin[total][l], m_vthAuxVarValMin[t][l]);
-            m_vthAuxVarValMax[total][l] = std::max(m_vthAuxVarValMax[total][l], m_vthAuxVarValMax[t][l]);
-            m_vthAuxVarValSum[total][l] += m_vthAuxVarValSum[t][l];
-            m_vthAuxVarValSum2[total][l] += m_vthAuxVarValSum2[t][l];
-        }
-    }
-
-    // write stats into the AuxData table
+    // nothing to do until the whole image has been processed
     if (m_PixCount < m_NumLPRPixels)
     {
         return;
     }
 
-    std::vector<double_t> auxVarMean;
-    std::vector<double_t> auxVarStDev;
-    for (int n=0; n < m_AuxVarNames.size(); ++n)
+    try
     {
-        const double_t sum_val2 = m_vthAuxVarValSum2[total][n];
-        const double_t sum_val = m_vthAuxVarValSum[total][n];
-        const double_t mean = sum_val / m_NumLPRPixels;
-        const double_t sd = ::sqrt((sum_val2 / m_NumLPRPixels) - (mean * mean));
-
-        auxVarMean.push_back(mean);
-        auxVarStDev.push_back(sd);
+        this->WriteAuxStats();
+        this->RunFinalizeFunc();
+    }
+    catch (itk::ExceptionObject&)
+    {
+        ResetPipeline();
+        throw;
     }
 
-    std::vector< double_t > stats[] = {
-        m_vthAuxVarValMin[total],
-        m_vthAuxVarValMax[total],
-        auxVarMean,
-        auxVarStDev
-    };
+    // make sure everything is set back to square one!
+    ResetPipeline();
+}
 
-    // ----------------------------------------------------
-    // create db fiels
-    otb::SQLiteTable::Pointer auxTab = static_cast<otb::SQLiteTable*>(
-                this->GetIndexedOutputs()[m_NumOutputs].GetPointer());
-
-    if (    !auxTab.IsNotNull()
-         || auxTab->GetDbConnection() == nullptr
-       )
+template <class TInputImage, class TOutputImage>
+void BMIModelFilter<TInputImage, TOutputImage>
+::WriteAuxStats(void)
+{
+    const size_t nvars = std::min(m_AuxVarNames.size(), static_cast<size_t>(m_AuxVarArLen));
+    if (nvars == 0 || m_BMIModule == nullptr)
     {
         return;
     }
-    auxTab->BeginTransaction();
 
-    std::vector< std::string > colnames;
+    // collect the final aux values of each 'thread'
+    std::vector<std::vector<double_t> > finals;
+    if (    m_KernelFunc != nullptr
+         && m_NumNeighbourPixel > 0
+       )
+    {
+        // kernel function: per-thread copies, but only of those
+        // threads that actually processed any pixels
+        for (size_t t=0; t < m_vthAuxVarAr.size() && t < m_vthNumPix.size(); ++t)
+        {
+            if (m_vthNumPix[t] > 0)
+            {
+                finals.push_back(m_vthAuxVarAr[t]);
+            }
+        }
+    }
+    else
+    {
+        // update(): works on auxVarAr directly, i.e. counts as a single thread
+        double_t* auxVar = static_cast<double_t*>(m_BMIModule->GetValuePtr(m_AuxVarAr_Name));
+        if (auxVar != nullptr)
+        {
+            finals.push_back(std::vector<double_t>(auxVar, auxVar + m_AuxVarArLen));
+        }
+    }
+
+    if (finals.empty())
+    {
+        NMProcWarn(<< "No aux variable values to summarise!");
+        return;
+    }
+
+    // summary statistics across threads
+    const double_t n = static_cast<double_t>(finals.size());
+    std::vector<double_t> vmin(nvars, itk::NumericTraits<double_t>::max());
+    std::vector<double_t> vmax(nvars, itk::NumericTraits<double_t>::NonpositiveMin());
+    std::vector<double_t> vsum(nvars, 0.0);
+    // (shifted) sums for the (population) stddev; shifting by the
+    // first value avoids cancellation errors (e.g. constant values -> 0)
+    const std::vector<double_t>& vshift = finals[0];
+    std::vector<double_t> vsumd(nvars, 0.0);
+    std::vector<double_t> vsumd2(nvars, 0.0);
+    for (const auto& fv : finals)
+    {
+        for (size_t l=0; l < nvars; ++l)
+        {
+            vmin[l] = std::min(vmin[l], fv[l]);
+            vmax[l] = std::max(vmax[l], fv[l]);
+            vsum[l] += fv[l];
+            const double_t d = fv[l] - vshift[l];
+            vsumd[l] += d;
+            vsumd2[l] += d * d;
+        }
+    }
+    std::vector<double_t> vmean(nvars), vsd(nvars);
+    for (size_t l=0; l < nvars; ++l)
+    {
+        vmean[l] = vsum[l] / n;
+        vsd[l] = ::sqrt(std::max(0.0, (vsumd2[l] - vsumd[l] * vsumd[l] / n) / n));
+    }
+
+    const std::vector<std::string> statNames = {"min", "max", "mean", "sum", "stddev"};
+    const std::vector<std::vector<double_t>* > stats = {&vmin, &vmax, &vmean, &vsum, &vsd};
+
+    // ----------------------------------------------------
+    // write the aux table: one row per statistic, the first
+    // (text) column 'statistic' identifies the row
+    otb::SQLiteTable::Pointer auxTab;
+    if (m_AuxVarDataIndex >= 0 && m_AuxVarDataIndex < this->GetNumberOfIndexedOutputs())
+    {
+        auxTab = dynamic_cast<otb::SQLiteTable*>(this->GetIndexedOutputs()[m_AuxVarDataIndex].GetPointer());
+    }
+    if (auxTab.IsNull() || auxTab->GetDbConnection() == nullptr)
+    {
+        NMProcWarn(<< "No aux table available - aux variable summary not written!");
+        return;
+    }
+
+    auxTab->BeginTransaction();
+    std::vector<std::string> colnames;
+    std::vector<otb::AttributeTable::ColumnValue> colvalues;
+
     colnames.push_back("statistic");
-    auxTab->AddColumn(colnames[0], otb::AttributeTable::ATTYPE_STRING);
-    std::vector< otb::AttributeTable::TableColumnType > coltypes;
-    coltypes.push_back(otb::AttributeTable::ATTYPE_STRING);
-    std::vector< otb::AttributeTable::ColumnValue > colvalues;
+    if (auxTab->ColumnExists(colnames[0]) < 0)
+    {
+        auxTab->AddColumn(colnames[0], otb::AttributeTable::ATTYPE_STRING);
+    }
     otb::AttributeTable::ColumnValue sval;
     sval.type = otb::AttributeTable::ATTYPE_STRING;
     colvalues.push_back(sval);
-    std::string statName[] = {"min", "max", "mean", "stdev"};
 
-    for (int var=0; var < m_AuxVarNames.size(); ++var)
+    for (size_t l=0; l < nvars; ++l)
     {
-        auxTab->AddColumn(m_AuxVarNames[var], otb::AttributeTable::ATTYPE_DOUBLE);
-        colnames.push_back(m_AuxVarNames[var]);
-        coltypes.push_back(otb::AttributeTable::ATTYPE_DOUBLE);
+        if (auxTab->ColumnExists(m_AuxVarNames[l]) < 0)
+        {
+            auxTab->AddColumn(m_AuxVarNames[l], otb::AttributeTable::ATTYPE_DOUBLE);
+        }
+        colnames.push_back(m_AuxVarNames[l]);
         otb::AttributeTable::ColumnValue cval;
         cval.type = otb::AttributeTable::ATTYPE_DOUBLE;
         colvalues.push_back(cval);
     }
     auxTab->EndTransaction();
 
-    // -----------------------------------------------------
-    // enter stats values
     auxTab->PrepareBulkSet(colnames, true);
-
-    for (int s=0; s < 4; ++s)
+    for (size_t s=0; s < statNames.size(); ++s)
     {
-        char* sname = new char[statName[s].length()];
-        ::sprintf(sname, "%s", statName[s].c_str());
-        colvalues[0].tval = sname;
-        for (int vl=1; vl < m_AuxVarNames.size() + 1; ++vl)
+        std::vector<char> sname(statNames[s].begin(), statNames[s].end());
+        sname.push_back('\0');
+        colvalues[0].tval = sname.data();
+        for (size_t l=0; l < nvars; ++l)
         {
-            colvalues[vl].dval = stats[s][vl-1];
+            colvalues[l+1].dval = (*stats[s])[l];
         }
         auxTab->DoBulkSet(colvalues);
     }
 
-    // ------------------------
-    // make sure everything is set back to square one!
-    ResetPipeline();
+    NMProcDebug(<< "aux variable summary over " << finals.size() << " thread(s) written");
 }
 
 } // end of namspace

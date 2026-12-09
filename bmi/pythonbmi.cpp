@@ -237,7 +237,7 @@ namespace bmi
             }
 
             msg << "PythonBMI::initialize - added '" << ppath << "' to system path!";
-            bmilog(LEVEL_INFO, msg.str().c_str());
+            bmilog(LEVEL_DEBUG, msg.str().c_str());
             msg.str("");
 
 
@@ -309,7 +309,7 @@ namespace bmi
             {
                 msg << "Module '" << this->mPyModuleName << "' imported";
             }
-            bmilog(LEVEL_INFO, msg.str().c_str());
+            bmilog(LEVEL_DEBUG, msg.str().c_str());
             msg.str("");
 
             if (bHaveStamp)
@@ -332,19 +332,19 @@ namespace bmi
             }
 
             msg << "PythonBMI model '" << this->mBMIClass << "' instantiated";
-            bmilog(LEVEL_INFO, msg.str().c_str());
+            bmilog(LEVEL_DEBUG, msg.str().c_str());
             msg.str("");
 
             // call the init method on the bmi model
             mPyObject.attr("initialize")(config_file);
 
             msg << "PythonBMI model '" << this->mBMIClass << "' initialised";
-            bmilog(LEVEL_INFO, msg.str().c_str());
+            bmilog(LEVEL_DEBUG, msg.str().c_str());
             msg.str("");
 
             this->mIsSink = true;
 
-            bmilog(LEVEL_INFO, "PythonBMI: intitialisation complete!");
+            bmilog(LEVEL_DEBUG, "PythonBMI: intitialisation complete!");
 
             LogPyOutputEnd();
         }

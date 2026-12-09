@@ -632,14 +632,18 @@ NMIterableComponent::findUpstreamComponentByUserId(const QString& userId)
             }
         }
 
-        // STEP 2: look at sibling components at higher time levels
+        // STEP 2: look at sibling components at same and lower time levels
+        //         (i.e. same hierarchy level); stop at the first match
         host = this->getHostComponent();
         if (host != nullptr)
         {
-            mc = host->findComponentByUserId(userId, this->getTimeLevel());
-            if (mc == nullptr)
+            for (int tl = this->getTimeLevel(); tl >= 0 && mc == nullptr; --tl)
             {
-                host = host->getHostComponent();
+                mc = host->findComponentByUserId(userId, tl);
+            }
+            if (mc != nullptr)
+            {
+                return mc;
             }
         }
     }

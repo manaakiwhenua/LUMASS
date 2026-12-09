@@ -51,8 +51,61 @@
 #include <pybind11/embed.h>
 
 #include <iostream>
+#include <map>
+#include <utility>
 
 #include "lumasspythonbmi_export.h"
+
+namespace
+{
+    // (modification time [ns], size [bytes]) of a module's source file
+    // when it was last (re-)loaded; shared by all PythonBMI objects, since
+    // they share the interpreter's module cache (sys.modules)
+    using SourceStamp = std::pair<long long, long long>;
+    std::map<std::string, SourceStamp> loadedSourceStamps;
+
+    bool getSourceStamp(const py::module_& mod, SourceStamp& stamp)
+    {
+        try
+        {
+            if (!py::hasattr(mod, "__file__") || mod.attr("__file__").is_none())
+            {
+                return false;
+            }
+
+            py::object st = py::module_::import("os").attr("stat")(mod.attr("__file__"));
+            stamp.first = st.attr("st_mtime_ns").cast<long long>();
+            stamp.second = st.attr("st_size").cast<long long>();
+        }
+        catch (py::error_already_set&)
+        {
+            // e.g. the file has been removed in the meantime
+            return false;
+        }
+        return true;
+    }
+
+    // Python validates a module's cached byte code (__pycache__/*.pyc) only
+    // by the source file's modification time in seconds and its size, so it
+    // misses changes made within the same second that don't change the size;
+    // remove it before re-loading - Python just creates it again
+    void removeCachedByteCode(const py::module_& mod)
+    {
+        try
+        {
+            py::object cached = py::module_::import("importlib.util").attr("cache_from_source")(mod.attr("__file__"));
+            py::module_ os = py::module_::import("os");
+            if (os.attr("path").attr("isfile")(cached).cast<bool>())
+            {
+                os.attr("remove")(cached);
+            }
+        }
+        catch (py::error_already_set&)
+        {
+            // not a source module or no access - nothing to do
+        }
+    }
+}
 
 #define PyBMIFuncGuard( msg_str ) \
     std::stringstream _stream; \
@@ -216,7 +269,10 @@ namespace bmi
             // ... nope, nothing there. We'll do a first time init ...
 
             mIsSink = false;
-            // import the module
+
+            // import the module; note: if it has been imported before,
+            // import just returns the cached module (s. sys.modules)
+            const bool bCached = pysys.attr("modules").contains(py::str(this->mPyModuleName));
             mPyModule = py::module_::import(this->mPyModuleName.c_str());
             if (mPyModule.is_none() || mPyModule.ptr() == nullptr)
             {
@@ -225,11 +281,45 @@ namespace bmi
                 bmilog(LEVEL_ERROR, msg.str().c_str());
                 return;
             }
-            mPyModule.reload();
 
-            msg << "Module '" << this->mPyModuleName << "' imported";
+            // only reload (i.e. re-execute) the module, if its source
+            // file has changed since it was last loaded
+            SourceStamp stamp;
+            const bool bHaveStamp = getSourceStamp(mPyModule, stamp);
+            auto stampIt = loadedSourceStamps.find(this->mPyModuleName);
+            if (    bCached
+                 && (    !bHaveStamp
+                      || stampIt == loadedSourceStamps.end()
+                      || stampIt->second != stamp
+                    )
+               )
+            {
+                if (bHaveStamp)
+                {
+                    removeCachedByteCode(mPyModule);
+                }
+                mPyModule.reload();
+                msg << "Module '" << this->mPyModuleName << "' re-loaded";
+            }
+            else if (bCached)
+            {
+                msg << "Module '" << this->mPyModuleName << "' unchanged - not re-loaded";
+            }
+            else
+            {
+                msg << "Module '" << this->mPyModuleName << "' imported";
+            }
             bmilog(LEVEL_INFO, msg.str().c_str());
             msg.str("");
+
+            if (bHaveStamp)
+            {
+                loadedSourceStamps[this->mPyModuleName] = stamp;
+            }
+            else
+            {
+                loadedSourceStamps.erase(this->mPyModuleName);
+            }
 
             // load the PythonBMI class
             mPyObject = mPyModule.attr(this->mBMIClass.c_str())();

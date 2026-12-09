@@ -395,6 +395,41 @@ NMModelController::initPythonInterpreter(void)
         if (!Py_IsInitialized())
         {
             py::initialize_interpreter();
+
+#ifdef _WIN32
+            // LUMASS is a GUI (non-console) application on Windows, so any
+            // console program started from Python (e.g. 'git' called by
+            // versioneer-based packages such as bmipy on import) would pop
+            // up its own terminal window; we suppress these windows by
+            // making CREATE_NO_WINDOW the default for subprocess.Popen;
+            // note: this is only done when the process has no console
+            // attached (i.e. lumass GUI); console apps like lumassengine
+            // pass their console on to child processes, so no windows pop
+            // up and child output still shows in the user's terminal
+            try
+            {
+                py::exec(R"(
+import ctypes as _lumass_ct
+import subprocess as _lumass_sp
+if (not _lumass_ct.windll.kernel32.GetConsoleWindow()
+        and not getattr(_lumass_sp.Popen, '_lumass_no_window', False)):
+    class _LumassNoWindowPopen(_lumass_sp.Popen):
+        _lumass_no_window = True
+        _lumass_flag = _lumass_sp.CREATE_NO_WINDOW
+        def __init__(self, *args, **kwargs):
+            kwargs['creationflags'] = (kwargs.get('creationflags', 0) or 0) \
+                                      | self._lumass_flag
+            super().__init__(*args, **kwargs)
+    _lumass_sp.Popen = _LumassNoWindowPopen
+del _lumass_sp, _lumass_ct
+)");
+            }
+            catch (std::exception& e)
+            {
+                NMLogWarn(<< "Failed to suppress console windows for "
+                          << "Python subprocesses: " << e.what());
+            }
+#endif
         }
 #endif
 }

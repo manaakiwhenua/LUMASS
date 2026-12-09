@@ -84,6 +84,7 @@
 
 #ifdef LUMASS_PYTHON
 #include "Python_wrapper.h"
+#include <pybind11/numpy.h>
 #endif
 
 #include "itkProcessObject.h"
@@ -94,6 +95,7 @@
 #include "NMMfwException.h"
 #include "NMModelController.h"
 #include "NMModelComponent.h"
+#include "NMIterableComponent.h"
 
 #include "itkProcessObject.h"
 #include "otbImage.h"
@@ -531,51 +533,136 @@ NMBMIWrapper::updateSettings()
         return;
     }
 
-    QStringList auxInputDataKeys = {"kernel_int_data", "kernel_float_data"};
+    // component specific settings (s. parseYamlConfig) take precedence over
+    // model-wide settings of the same name; the latter aren't even evaluated
+    QStringList compKeys;
+    for (const auto& cs : mComponentSettings)
+    {
+        compKeys << cs.first;
+    }
 
     QStringList modelSettings = mController->getModelSettingsList();
     foreach(const QString& s, modelSettings)
     {
+        if (compKeys.contains(s))
+        {
+            NMLogDebug(<< "model setting '" << s.toStdString()
+                       << "' overridden by component setting");
+            continue;
+        }
+
         QString expr = mController->getSetting(s).toString();
         QString val = mController->processStringParameter(this, expr);
+        this->applySetting(s, val);
+    }
 
-        mPtrBMILib->SetSetting(s.toStdString(), val.toStdString());
+    for (const auto& cs : mComponentSettings)
+    {
+        this->applySetting(cs.first, cs.second);
+    }
 
-        if (auxInputDataKeys.contains(s))
+    this->applyAuxVars();
+}
+
+void
+NMBMIWrapper::applyAuxVars(void)
+{
+    if (mAuxVarNames.isEmpty())
+    {
+        return;
+    }
+
+#ifdef LUMASS_PYTHON
+    // auxiliary variables defined in the component's 'AuxVars' section
+    // replace whatever the BMI object defined in its constructor; the
+    // object's _init hook (s. otb::BMIModelFilter) may still adjust them
+    try
+    {
+        py::object pyobj = mPtrBMILib->mPyObject;
+        if (!py::hasattr(pyobj, "values") || !py::hasattr(pyobj, "settings"))
         {
-            val = val.simplified();
-            QStringList valList = val.split(' ', Qt::SkipEmptyParts);
-            if (valList.size() < 2)
-            {
-                valList = val.split(',', Qt::SkipEmptyParts);
-            }
+            NMLogError(<< "Failed setting auxiliary variables: the BMI object "
+                       << "doesn't provide 'values' and 'settings'!");
+            return;
+        }
 
-            if (valList.size() > 0)
+        const py::ssize_t num = static_cast<py::ssize_t>(mAuxVarValues.size());
+        py::array_t<double> ar(num);
+        std::copy(mAuxVarValues.begin(), mAuxVarValues.end(), ar.mutable_data());
+
+        py::list names;
+        foreach(const QString& n, mAuxVarNames)
+        {
+            names.append(py::str(n.toStdString()));
+        }
+
+        const std::string arname = "auxVarAr";
+        pyobj.attr("values")[py::str(arname)] = ar;
+        pyobj.attr("settings")[py::str("auxVarNames")] = names;
+
+        // keep the BMI grid info consistent, if the object provides it
+        if (py::hasattr(pyobj, "valueGridRank"))
+        {
+            pyobj.attr("valueGridRank")[py::str(arname)] = py::int_(1);
+        }
+        if (py::hasattr(pyobj, "valueGridSize"))
+        {
+            pyobj.attr("valueGridSize")[py::str(arname)] = py::int_(num);
+        }
+        if (py::hasattr(pyobj, "valueGridShape"))
+        {
+            pyobj.attr("valueGridShape")[py::str(arname)] = py::make_tuple(num);
+        }
+    }
+    catch (py::error_already_set& eas)
+    {
+        NMLogError(<< "Failed setting auxiliary variables: " << eas.what());
+    }
+#endif
+}
+
+void
+NMBMIWrapper::applySetting(const QString& key, const QString& value)
+{
+    mPtrBMILib->SetSetting(key.toStdString(), value.toStdString());
+
+    static const QStringList auxInputDataKeys = {"kernel_int_data", "kernel_float_data"};
+    if (!auxInputDataKeys.contains(key))
+    {
+        return;
+    }
+
+    QString val = value.simplified();
+    QStringList valList = val.split(' ', Qt::SkipEmptyParts);
+    if (valList.size() < 2)
+    {
+        valList = val.split(',', Qt::SkipEmptyParts);
+    }
+
+    if (valList.size() > 0)
+    {
+        bool bok;
+        if (key.contains("int"))
+        {
+            m_AuxIntData.clear();
+            foreach(const QString& v, valList)
             {
-                bool bok;
-                if (s.contains("int"))
+                const int64_t ival = v.trimmed().toLongLong(&bok);
+                if (bok)
                 {
-                    m_AuxIntData.clear();
-                    foreach(const QString& v, valList)
-                    {
-                        const int64_t ival = v.toLongLong(&bok);
-                        if (bok)
-                        {
-                            m_AuxIntData.push_back(ival);
-                        }
-                    }
+                    m_AuxIntData.push_back(ival);
                 }
-                else // must be of type float then
+            }
+        }
+        else // must be of type float then
+        {
+            m_AuxDoubleData.clear();
+            foreach(const QString& v, valList)
+            {
+                const double_t dval = v.trimmed().toDouble(&bok);
+                if (bok)
                 {
-                    m_AuxDoubleData.clear();
-                    foreach(const QString& v, valList)
-                    {
-                        const double_t dval = v.toDouble(&bok);
-                        if (bok)
-                        {
-                            m_AuxDoubleData.push_back(dval);
-                        }
-                    }
+                    m_AuxDoubleData.push_back(dval);
                 }
             }
         }
@@ -610,97 +697,304 @@ NMBMIWrapper::parseYamlConfig()
         return;
     }
 
-    QString yamlStr;
-    QFile rawYaml(this->mParsedYamlConfigFileName);
-    if (rawYaml.open(QIODevice::ReadOnly))
+    mComponentSettings.clear();
+    mAuxVarNames.clear();
+    mAuxVarValues.clear();
+
+    // The BMI component's configuration is looked up in the following
+    // (top-level) sections of the yaml file (first match wins):
+    //   1. LumassBMIConfig_<UserID of the component>
+    //   2. LumassBMIConfig_<objectName of the component>
+    //   3. LumassBMIConfig   (legacy: one yaml file per BMI component)
+    //
+    // Only the selected section is evaluated, i.e. LUMASS expressions
+    // ($[...]$) in other sections of the same file (e.g. the model's main
+    // yaml file) are left alone.
+    QStringList sections;
+    NMModelComponent* host = qobject_cast<NMModelComponent*>(this->parent());
+    if (host != nullptr)
     {
-        yamlStr = QString(rawYaml.readAll());
-        yamlStr = this->mController->processStringParameter(this, yamlStr);
+        if (!host->getUserID().isEmpty())
+        {
+            sections << QString("LumassBMIConfig_%1").arg(host->getUserID());
+        }
+        sections << QString("LumassBMIConfig_%1").arg(host->objectName());
+    }
+    sections << QStringLiteral("LumassBMIConfig");
+    sections.removeDuplicates();
+
+    // keys that configure the BMI component itself; component specific
+    // settings that are passed on to the BMI object go into the nested
+    // 'Settings' map, e.g.
+    //
+    //   LumassBMIConfig_ShrinkWhite:
+    //     type: "bmi-python"
+    //     ...
+    //     Settings:
+    //       MaxAge: '$[AuxVar:maxage:2]$'
+    //     AuxVars:          # order = index in values['auxVarAr']
+    //       maxwhite: '$[math: ...]$'
+    //       whitecount: [0, '$[AuxWhiteGrow:whitecount:4]$']   # per step
+    static const QStringList reservedKeys = {
+        "type", "class_name", "library_name", "path",
+        "issink", "streamable", "threadable"};
+    static const QString settingsKey = QStringLiteral("Settings");
+    static const QString auxVarsKey = QStringLiteral("AuxVars");
+
+    auto evalStr = [this](const YAML::Node& node) -> QString
+    {
+        QString val = QString::fromStdString(node.as<std::string>());
+        if (val.contains(QStringLiteral("$[")) && this->mController != nullptr)
+        {
+            val = this->mController->processStringParameter(this, val);
+        }
+        return val;
+    };
+
+    auto toBool = [](const QString& str, bool& bok) -> bool
+    {
+        static const QStringList trueVals = {"true", "yes", "on", "y", "1"};
+        static const QStringList falseVals = {"false", "no", "off", "n", "0"};
+        const QString s = str.trimmed().toLower();
+        bok = trueVals.contains(s) || falseVals.contains(s);
+        return trueVals.contains(s);
+    };
+
+    // iteration step index (0-based) used to pick per-step 'AuxVars' values;
+    // as in NMProcess::linkInPipeline: the host's step or, if the host is
+    // at step 1, the step of the host's host
+    unsigned short curStep = 0;
+    if (host != nullptr)
+    {
+        NMIterableComponent* ihost = qobject_cast<NMIterableComponent*>(host);
+        if (ihost != nullptr && ihost->getIterationStep() > 1)
+        {
+            curStep = ihost->getIterationStep() - 1;
+        }
+        else if (host->getHostComponent() != nullptr && host->getHostComponent()->getIterationStep() > 1)
+        {
+            curStep = host->getHostComponent()->getIterationStep() - 1;
+        }
     }
 
     try
     {
-        YAML::Node configFile = YAML::Load(yamlStr.toStdString());
-                //YAML::LoadFile(mParsedYamlConfigFileName.toStdString());
+        YAML::Node configFile = YAML::LoadFile(mParsedYamlConfigFileName.toStdString());
         YAML::Node config;
+        QString section;
 
-        if (configFile.IsMap() && configFile["LumassBMIConfig"])
+        if (configFile.IsMap())
         {
-            config = configFile["LumassBMIConfig"];
+            foreach(const QString& sec, sections)
+            {
+                if (configFile[sec.toStdString()])
+                {
+                    config = configFile[sec.toStdString()];
+                    section = sec;
+                    break;
+                }
+            }
         }
-        else
+
+        if (section.isEmpty() || !config.IsMap())
         {
-            std::stringstream msg;
-            msg << "LumassBMIConfig not found in yaml!";
-            NMLogError(<< msg.str().c_str());
+            NMLogError(<< "None of the BMI configuration sections '"
+                       << sections.join("', '").toStdString() << "' found in '"
+                       << mParsedYamlConfigFileName.toStdString() << "'!");
             return;
         }
+        NMLogDebug(<< "using BMI configuration '" << section.toStdString()
+                   << "' from '" << mParsedYamlConfigFileName.toStdString() << "'");
 
-        std::string bmitype;
-        if (config.IsMap())
+        // evaluates a single value or a list of values (-> comma separated)
+        auto nodeToStr = [&evalStr](const YAML::Node& node, QString& val) -> bool
         {
-              if (config["type"])
-              {
-                  bmitype = config["type"].as<std::string>();
-              }
-              NMLogDebug(<< "type = " << bmitype);
+            val.clear();
+            if (node.IsScalar())
+            {
+                val = evalStr(node);
+            }
+            else if (node.IsSequence())
+            {
+                // e.g. kernel_float_data: [0.5, $[...]$, 3]
+                QStringList items;
+                for (std::size_t i=0; i < node.size(); ++i)
+                {
+                    if (node[i].IsScalar())
+                    {
+                        items << evalStr(node[i]);
+                    }
+                }
+                val = items.join(',');
+            }
+            else if (!node.IsNull())
+            {
+                return false;
+            }
+            return true;
+        };
 
-              this->mBMIClassName.clear();
-              if (config["class_name"])
-              {
-                  mBMIClassName = config["class_name"].as<std::string>().c_str();
-              }
-              NMLogDebug(<< "class_name = " << mBMIClassName.toStdString());
+        // evaluate the section's values
+        QMap<QString, QString> reserved;
+        for (YAML::const_iterator it = config.begin(); it != config.end(); ++it)
+        {
+            const QString key = QString::fromStdString(it->first.as<std::string>());
+            const YAML::Node& node = it->second;
 
-              this->mComponentName.clear();
-              if (config["library_name"])
-              {
-                  mComponentName = config["library_name"].as <std::string>().c_str();
-              }
-              NMLogDebug(<< "library_name = " << mComponentName.toStdString());
+            if (key == settingsKey)
+            {
+                if (node.IsNull())
+                {
+                    continue;
+                }
+                if (!node.IsMap())
+                {
+                    NMLogError(<< section.toStdString() << ": '" << settingsKey.toStdString()
+                               << "' must be a map of <name>: <value> pairs!");
+                    continue;
+                }
 
-              this->mComponentPath.clear();
-              if (config["path"])
-              {
-                  mComponentPath = config["path"].as<std::string>().c_str();
-              }
-              NMLogDebug(<< "path = " << mComponentPath.toStdString());
+                for (YAML::const_iterator sit = node.begin(); sit != node.end(); ++sit)
+                {
+                    const QString skey = QString::fromStdString(sit->first.as<std::string>());
+                    QString sval;
+                    if (!nodeToStr(sit->second, sval))
+                    {
+                        NMLogWarn(<< section.toStdString() << ": ignored setting '" << skey.toStdString()
+                                  << "' - only single values and lists are supported!");
+                        continue;
+                    }
+                    mComponentSettings << qMakePair(skey, sval);
+                    NMLogDebug(<< "component setting: " << skey.toStdString()
+                               << " = " << sval.toStdString());
+                }
+            }
+            else if (key == auxVarsKey)
+            {
+                if (node.IsNull())
+                {
+                    continue;
+                }
+                if (!node.IsMap())
+                {
+                    NMLogError(<< section.toStdString() << ": '" << auxVarsKey.toStdString()
+                               << "' must be a map of <name>: <value> pairs!");
+                    continue;
+                }
 
-              mComponentPathList.clear();
+                for (YAML::const_iterator ait = node.begin(); ait != node.end(); ++ait)
+                {
+                    const QString akey = QString::fromStdString(ait->first.as<std::string>());
+                    QString aval;
+                    bool bok = false;
+                    double dval = 0;
+                    // a list provides one value per iteration step (as other
+                    // LUMASS parameters do, i.e. subject to the component's
+                    // parameter handling policy); only the selected entry is
+                    // evaluated
+                    YAML::Node anode = ait->second;
+                    if (anode.IsSequence() && anode.size() > 0)
+                    {
+                        const int idx = this->mapHostIndexToPolicyIndex(curStep, anode.size());
+                        anode = anode[static_cast<std::size_t>(idx)];
+                    }
+                    if (anode.IsScalar())
+                    {
+                        aval = evalStr(anode).trimmed();
+                        dval = aval.toDouble(&bok);
+                    }
+                    if (!bok)
+                    {
+                        NMMfwException me(NMMfwException::NMProcess_InvalidParameter);
+                        me.setSource(this->objectName().toStdString());
+                        me.setDescription(QString("%1: auxiliary variable '%2' doesn't "
+                                                  "evaluate to a number ('%3')!")
+                                          .arg(section).arg(akey).arg(aval).toStdString());
+                        throw me;
+                    }
+                    if (mAuxVarNames.contains(akey))
+                    {
+                        NMLogWarn(<< section.toStdString() << ": duplicate auxiliary variable '"
+                                  << akey.toStdString() << "' ignored!");
+                        continue;
+                    }
+                    mAuxVarNames << akey;
+                    mAuxVarValues.push_back(dval);
+                    NMLogDebug(<< "aux var: " << akey.toStdString() << " = " << dval);
+                }
+            }
+            else if (reservedKeys.contains(key))
+            {
+                QString val;
+                if (!nodeToStr(node, val))
+                {
+                    NMLogError(<< section.toStdString() << ": invalid value for '"
+                               << key.toStdString() << "'!");
+                    continue;
+                }
+                reserved.insert(key, val);
+            }
+            else
+            {
+                // most likely a typo or a setting that should be under 'Settings'
+                NMLogWarn(<< section.toStdString() << ": ignored unknown key '" << key.toStdString()
+                          << "' - supported keys: " << reservedKeys.join(", ").toStdString()
+                          << ", " << settingsKey.toStdString()
+                          << ", " << auxVarsKey.toStdString()
+                          << " (component specific settings go under '"
+                          << settingsKey.toStdString() << ":')");
+            }
+        }
 
-              QStringList tmpList = mComponentPath.split(QDir::listSeparator(), Qt::SkipEmptyParts);
+        std::string bmitype = reserved.value("type").toStdString();
+        NMLogDebug(<< "type = " << bmitype);
 
-              foreach(const QString & pathItem, tmpList)
-              {
-                  QDir aDir(pathItem);
-                  if (aDir.isReadable())
-                  {
-                      mComponentPathList << pathItem;
-                  }
-                  else
-                  {
-                      NMLogError(<< "path: '" << pathItem.toStdString() << "' is not a readable path!");
-                      return;
-                  }
-              }
+        this->mBMIClassName = reserved.value("class_name");
+        NMLogDebug(<< "class_name = " << mBMIClassName.toStdString());
 
-              if (config["issink"])
-              {
-                  mIsSink = config["issink"].as<bool>();
-              }
-              NMLogDebug(<< "issink = " << mIsSink);
+        this->mComponentName = reserved.value("library_name");
+        NMLogDebug(<< "library_name = " << mComponentName.toStdString());
 
-              if (config["streamable"])
-              {
-                  mbIsStreamable = config["streamable"].as<bool>();
-              }
-              NMLogDebug(<< "streamable = " << mbIsStreamable);
+        this->mComponentPath = reserved.value("path");
+        NMLogDebug(<< "path = " << mComponentPath.toStdString());
 
-              if (config["threadable"])
-              {
-                  mbIsThreadable = config["threadable"].as<bool>();
-              }
-              NMLogDebug(<< "threadable = " << mbIsThreadable);
+        mComponentPathList.clear();
+        QStringList tmpList = mComponentPath.split(QDir::listSeparator(), Qt::SkipEmptyParts);
+        foreach(const QString & pathItem, tmpList)
+        {
+            QDir aDir(pathItem);
+            if (aDir.isReadable())
+            {
+                mComponentPathList << pathItem;
+            }
+            else
+            {
+                NMLogError(<< "path: '" << pathItem.toStdString() << "' is not a readable path!");
+                return;
+            }
+        }
+
+        const QStringList boolKeys = {"issink", "streamable", "threadable"};
+        bool* boolMembers[] = {&mIsSink, &mbIsStreamable, &mbIsThreadable};
+        for (int b=0; b < boolKeys.size(); ++b)
+        {
+            if (reserved.contains(boolKeys.at(b)))
+            {
+                bool bok = false;
+                const bool bval = toBool(reserved.value(boolKeys.at(b)), bok);
+                if (bok)
+                {
+                    *boolMembers[b] = bval;
+                }
+                else
+                {
+                    NMLogError(<< section.toStdString() << ": invalid value for '"
+                               << boolKeys.at(b).toStdString() << "': '"
+                               << reserved.value(boolKeys.at(b)).toStdString()
+                               << "' - expected true or false!");
+                }
+            }
+            NMLogDebug(<< boolKeys.at(b).toStdString() << " = " << *boolMembers[b]);
         }
 
         if (bmitype.compare("bmi-python") == 0)
@@ -719,6 +1013,10 @@ NMBMIWrapper::parseYamlConfig()
     catch(YAML::RepresentationException& re)
     {
         NMLogError(<< re.what());
+    }
+    catch(YAML::Exception& ye)
+    {
+        NMLogError(<< ye.what());
     }
 }
 

@@ -121,6 +121,8 @@ protected:
     void parseYamlConfig();
     void initialiseBMILibrary();
     void updateSettings();
+    void applySetting(const QString& key, const QString& value);
+    void applyAuxVars(void);
 
 
     // will have mbIsSink in superclass (i.e. NMProcess)
@@ -139,6 +141,17 @@ protected:
 
     QString mYamlConfigFileName;
     QString mParsedYamlConfigFileName;
+
+    // component specific settings, i.e. the entries of the 'Settings' map
+    // of the component's LumassBMIConfig section (evaluated, in file order)
+    QList<QPair<QString, QString> > mComponentSettings;
+
+    // auxiliary variables, i.e. the entries of the 'AuxVars' map of the
+    // component's LumassBMIConfig section (evaluated, in file order);
+    // passed on to the BMI object as values['auxVarAr'] and
+    // settings['auxVarNames']
+    QStringList mAuxVarNames;
+    std::vector<double> mAuxVarValues;
 
     QList<QStringList> mKernelRadius;
     QString mKernelShapeType;
